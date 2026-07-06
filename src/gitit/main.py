@@ -184,6 +184,7 @@ RAW_GITMOJIS = [
     ("♻️ refactor:   程式碼重構 (不是修改 Bug 也不是新增功能)", "♻️ refactor"),
     ("📝 docs:       修改 README、註解或說明文件", "📝 docs"),
     ("🎨 style:      調整程式碼格式、排版、提示泡泡視覺 (不影響代碼邏輯)", "🎨 style"),
+    ("🍱 assets:     新增靜態資產 / 圖片、字型、多媒體多載檔案", "🍱 assets"),
     ("⚡ perf:       效能優化 / 提升自動化腳本執行速度", "⚡ perf"),
     ("🔧 config:     修改設定檔 (如 pyproject.toml / cliff.toml)", "🔧 config"),
     ("⚙️ chore:      日常維護 / 調整 .gitignore、調整本機開發腳本", "⚙️ chore"),
