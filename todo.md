@@ -8,6 +8,7 @@
 - [ ] 註冊 PyPI 帳號並配置發布 Token
 - [ ] 測試在 Linux 與 Mac 環境下的相容性
 - [ ] feat: add src folder and package folder when init (ensure the package folder name is legitimate)
+- [ ] feat: default setting for pyproject.toml (tool.uv, project.scripts,and build-system)
 - [ ] feat: pull and sync for all project
 - [ ] feat: detect and ask for create CI/CD template(uv/requirement.txt).
 
