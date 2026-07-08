@@ -205,6 +205,10 @@ for display_text, commit_type in RAW_GITMOJIS:
             display_text = display_text.replace("🛡️ security:", "🛡️  security:")
         elif "♻️" in display_text:
             display_text = display_text.replace("♻️ refactor:", "♻️  refactor:")
+        elif "⚙️" in display_text:
+            display_text = display_text.replace("⚙️ chore:", "⚙️  chore:")
+        elif "◀️" in display_text:
+            display_text = display_text.replace("◀️ revert:", "◀️  revert:")
     GITMOJIS.append((display_text, commit_type))
 
 
