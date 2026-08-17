@@ -79,7 +79,7 @@ def parse_env_file(file_path):
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, value = line.split("=", 1)
-                os.environ[key.strip()] = value.strip().strip('"').strip("'")
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
     except Exception as e:
         print(f"⚠️ 解析設定檔時發生錯誤: {e}")
 
@@ -816,10 +816,12 @@ def main():
     print("🐙 [InaStory-Gitmoji] 歡迎使用互動式提交工具 desu Wah! \n")
     sys.stdout.flush()
 
+    # 🔑 啟動時統一載入 Gitit 設定
+    load_env(suppress_warning=True)
+
     # 🌟 2. 緊接著抽查環境變數，有缺就會直接在這裡噴出 ⚠️ 提示
     if not is_git_repository():
         print("🔍 偵測到目前目錄「不是」Git 倉庫...\n")
-        load_env()
         handle_non_repo_workflow()
         return
 
@@ -868,8 +870,6 @@ def main():
             )
             check_and_prompt_global_setup()
         return
-
-    load_env()
 
     if not check_and_stage_files(changed_files):
         return
