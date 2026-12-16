@@ -1,20 +1,56 @@
 [project]
 name = "gitit"
-version = "0.1.0"
-description = "An interactive, emoji-guided workflow for GitHub submissions"
+version = "0.2.0"
+description = "An interactive Git CLI integrating Conventional Commits and Gitmoji"
 readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "ArKenDesuWah" }]
 requires-python = ">=3.11"
+keywords = ["git", "gitmoji", "conventional-commits", "cli", "github"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Version Control :: Git",
+]
 dependencies = [
-    "inquirer>=3.4.1",
-    "python-dotenv>=1.2.3",
+    "python-dotenv>=1.0.0",
+    "questionary>=2.1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/inastory/github-submit-tool"
+Repository = "https://github.com/inastory/github-submit-tool"
+Issues = "https://github.com/inastory/github-submit-tool/issues"
+
+[project.scripts]
+gitit = "gitit.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
 ]
 
 [tool.uv]
 package = true
 
-[project.scripts]
-gitit = "gitit.main:main"
-
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
