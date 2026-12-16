@@ -126,13 +126,17 @@ def _init_repo(path: Path) -> GitClient:
 def test_zero_commit_clean_repo_does_not_offer_publish(tmp_path):
     repo = tmp_path / "empty-repo"
     git = _init_repo(repo)
-    ui = FakeUI()
+    ui = FakeUI(selects=["exit"])
     cfg = load_config(cwd=repo, home=tmp_path / "home", environ={})
 
     code = run_smart_workflow(ui=ui, git=git, github=FakeGitHub(), config=cfg)
 
     assert code == 0
-    assert ui.select_prompts == []
+    assert len(ui.select_prompts) == 1
+    _, choices, _ = ui.select_prompts[0]
+    option_values = [c.value for c in choices]
+    assert "publish" not in option_values
+    assert "config" in option_values
     assert any("尚未有任何 Commit" in msg for msg in ui.messages)
 
 
@@ -141,10 +145,10 @@ def test_first_commit_offers_all_types_with_init_default_and_normalizes_scope(tm
     git = _init_repo(repo)
     (repo / "app.py").write_text("print('hi')\n", encoding="utf-8")
 
-    # User picks a non-init type on first commit, types uppercase scope, and skips publish
+    # Hub defaults to commit -> pick non-init type -> uppercase scope -> skip publish
     ui = FakeUI(
         checkboxes=[["app.py"]],
-        selects=["✨ feat", "skip"],
+        selects=["commit", "✨ feat", "skip"],
         texts=["  Core  ", "bootstrap application"],
     )
     cfg = load_config(cwd=repo, home=tmp_path / "home", environ={})
@@ -152,10 +156,12 @@ def test_first_commit_offers_all_types_with_init_default_and_normalizes_scope(tm
     code = run_smart_workflow(ui=ui, git=git, github=FakeGitHub(), config=cfg)
 
     assert code == 0
-    # First select is commit type: all choices available, default is 🎉 init
-    _, choices, default = ui.select_prompts[0]
-    assert len(choices) > 1
-    assert default == "🎉 init"
+    # First select is hub menu (default=commit); second is commit type (default=🎉 init)
+    _, _, hub_default = ui.select_prompts[0]
+    assert hub_default == "commit"
+    _, type_choices, type_default = ui.select_prompts[1]
+    assert len(type_choices) > 1
+    assert type_default == "🎉 init"
 
     log_line = _git(repo, "log", "-1", "--pretty=%s").strip()
     assert log_line == "✨ feat(core): bootstrap application"
@@ -174,10 +180,10 @@ def test_unchecking_previously_staged_file_unstages_it_before_commit(tmp_path):
     _git(repo, "add", "skip.txt")  # Already staged before running gitit
     _git(repo, "remote", "add", "origin", "https://example.com/u/repo.git")
 
-    # User selects only keep.txt (unchecks skip.txt) and chooses to keep commit local
+    # Hub -> commit -> select only keep.txt -> keep commit local
     ui = FakeUI(
         checkboxes=[["keep.txt"]],
-        selects=["🐛 fix", "keep"],
+        selects=["commit", "🐛 fix", "keep"],
         texts=["core", "update keep only"],
     )
     cfg = load_config(cwd=repo, home=tmp_path / "home", environ={})
@@ -203,13 +209,14 @@ def test_publish_prompts_template_creation_when_token_missing(tmp_path):
     _git(repo, "add", ".")
     git.commit("🎉 init(init): initial commit")
 
-    # Clean tree, no origin -> private publish -> missing token -> create template
-    ui = FakeUI(selects=["private"], confirms=[True])
+    # Clean tree, no origin -> hub default is publish -> private -> missing token -> create template
+    ui = FakeUI(selects=["publish", "private"], confirms=[True])
     cfg = load_config(cwd=repo, home=home, environ={})
 
     code = run_smart_workflow(ui=ui, git=git, github=FakeGitHub(), config=cfg)
 
     assert code == 0
+    assert ui.select_prompts[0][2] == "publish"
     assert (home / ".config" / "gitit" / ".env").is_file()
     assert any("GITHUB_TOKEN" in msg for msg in ui.messages)
 
@@ -230,13 +237,70 @@ def test_push_without_upstream_uses_set_upstream(tmp_path, monkeypatch):
 
     monkeypatch.setattr(git, "push", fake_push)
 
+    # Selecting push directly from hub runs push without a redundant confirmation prompt
     ui = FakeUI(selects=["push"])
     cfg = load_config(cwd=repo, home=tmp_path / "home", environ={})
 
     code = run_smart_workflow(ui=ui, git=git, github=FakeGitHub(), config=cfg)
 
     assert code == 0
+    assert ui.select_prompts[0][2] == "push"
     assert push_calls == [("main", True)]
+
+
+def test_clean_synced_repo_hub_defaults_to_log_and_reaches_log(tmp_path):
+    repo = tmp_path / "synced"
+    git = _init_repo(repo)
+    (repo / "a.txt").write_text("1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    git.commit("🎉 init(init): initial commit")
+    _git(repo, "remote", "add", "origin", "https://example.com/u/synced.git")
+    head_sha = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "update-ref", "refs/remotes/origin/main", head_sha)
+    _git(repo, "branch", "--set-upstream-to=origin/main", "main")
+
+    # Hub defaults to log -> enter log -> exit log
+    ui = FakeUI(selects=["log", "__exit__"])
+    cfg = load_config(cwd=repo, home=tmp_path / "home", environ={})
+
+    code = run_smart_workflow(ui=ui, git=git, github=FakeGitHub(), config=cfg)
+
+    assert code == 0
+    assert ui.select_prompts[0][2] == "log"
+    assert any("Commit 歷史紀錄" in msg for msg in ui.messages)
+
+
+def test_hub_with_changes_allows_opening_config_without_committing(tmp_path):
+    repo = tmp_path / "dirty"
+    home = tmp_path / "home"
+    git = _init_repo(repo)
+    (repo / "draft.txt").write_text("wip\n", encoding="utf-8")
+
+    # Even with dirty working tree, user can open config from the main hub
+    ui = FakeUI(selects=["config"], confirms=[True])
+    cfg = load_config(cwd=repo, home=home, environ={})
+
+    code = run_smart_workflow(ui=ui, git=git, github=FakeGitHub(), config=cfg)
+
+    assert code == 0
+    assert ui.select_prompts[0][2] == "commit"
+    assert (home / ".config" / "gitit" / ".env").is_file()
+
+
+def test_non_repo_hub_allows_opening_config(tmp_path):
+    workdir = tmp_path / "empty-dir"
+    home = tmp_path / "home"
+    workdir.mkdir()
+
+    ui = FakeUI(selects=["config"], confirms=[True])
+    cfg = load_config(cwd=workdir, home=home, environ={})
+
+    code = run_smart_workflow(ui=ui, git=GitClient(cwd=workdir), github=FakeGitHub(), config=cfg)
+
+    assert code == 0
+    _, choices, _ = ui.select_prompts[0]
+    assert "config" in [c.value for c in choices]
+    assert (home / ".config" / "gitit" / ".env").is_file()
 
 
 def test_config_workflow_masks_token_and_can_create_template(tmp_path):
@@ -360,3 +424,38 @@ def test_log_workflow_interactive_detail_diff_and_back_loop(tmp_path):
     assert "app.py" in output
     assert "-v = 1" in output
     assert "+v = 2" in output
+
+
+def test_log_workflow_interactive_filter_by_type_and_clear(tmp_path):
+    repo = tmp_path / "repo"
+    git = _init_repo(repo)
+    (repo / "a.py").write_text("1\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    git.commit("🎉 init(init): initial commit")
+
+    (repo / "a.py").write_text("2\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    git.commit("✨ feat(cli): add interactive menu")
+
+    (repo / "a.py").write_text("3\n", encoding="utf-8")
+    _git(repo, "add", "a.py")
+    git.commit("🐛 fix(core): fix edge case")
+
+    # Open filter -> choose type -> pick "feat" -> open filter -> clear -> exit
+    ui = FakeUI(selects=["__filter__", "type", "feat", "__filter__", "clear", "__exit__"])
+
+    code = run_log_workflow(ui=ui, git=git, plain=False)
+
+    assert code == 0
+    # After filtering by "feat", the log list prompt (index 3) should contain only the feat commit
+    _, filtered_choices, _ = ui.select_prompts[3]
+    commit_labels = [c.label for c in filtered_choices if c.value not in ("__filter__", "__exit__")]
+    assert len(commit_labels) == 1
+    assert "✨ feat(cli): add interactive menu" in commit_labels[0]
+
+    # After clearing filters, the log list prompt (index 5) should restore all 3 commits
+    _, restored_choices, _ = ui.select_prompts[5]
+    restored_labels = [
+        c.label for c in restored_choices if c.value not in ("__filter__", "__exit__")
+    ]
+    assert len(restored_labels) == 3
