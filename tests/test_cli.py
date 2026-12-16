@@ -23,6 +23,7 @@ def test_cli_config_init_creates_global_template(tmp_path, monkeypatch):
 
     assert exit_code == 0
     assert (home / ".config" / "gitit" / ".env").is_file()
+    assert (home / ".config" / "gitit" / "config.toml").is_file()
 
 
 def test_cli_log_parser_accepts_filters_and_rejects_non_positive_limit():
