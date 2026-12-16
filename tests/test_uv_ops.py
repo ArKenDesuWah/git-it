@@ -47,6 +47,7 @@ def test_uv_client_constructs_exact_commands(tmp_path):
     client.sync(dev=True)
     client.venv(clear=True)
     client.tool_install_editable()
+    client.tool_list()
 
     assert recorded == [
         ["uv", "add", "httpx", "rich"],
@@ -56,6 +57,7 @@ def test_uv_client_constructs_exact_commands(tmp_path):
         ["uv", "sync", "--dev"],
         ["uv", "venv", "--clear"],
         ["uv", "tool", "install", "--editable", ".", "--force"],
+        ["uv", "tool", "list"],
     ]
 
 
