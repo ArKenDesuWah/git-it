@@ -1,4 +1,10 @@
-from gitit.config import load_config, write_env_template
+from gitit.config import (
+    InitPreferences,
+    load_config,
+    load_init_preferences,
+    write_env_template,
+    write_prefs_template,
+)
 
 
 def test_load_config_respects_priority_env_over_local_over_global_over_legacy(tmp_path):
@@ -103,3 +109,39 @@ def test_load_config_ignores_unreadable_env_files(tmp_path, monkeypatch):
     assert snapshot.username == "env_user"
     assert snapshot.token is None
     assert snapshot.loaded_from == ()
+
+
+def test_load_init_preferences_defaults_when_missing(tmp_path):
+    prefs, loaded_path = load_init_preferences(home=tmp_path)
+    assert loaded_path is None
+    assert prefs == InitPreferences()
+    assert prefs.python_version == "3.13"
+    assert prefs.python_layout == "src"
+    assert prefs.python_extra_dirs == ("tests", "docs")
+    assert prefs.python_create_readme is True
+
+
+def test_write_and_load_init_preferences_toml(tmp_path):
+    path, created = write_prefs_template(home=tmp_path)
+    assert created is True
+    assert path == tmp_path / ".config" / "gitit" / "config.toml"
+
+    # Writing again without overwrite preserves user edits
+    path.write_text(
+        '[python]\nversion = "3.12"\nlayout = "flat"\nextra_dirs = ["tests", "scripts"]\n'
+        "create_venv = false\ncreate_readme = false\ninitial_commit = false\n"
+        "[react]\ntypescript = true\n",
+        encoding="utf-8",
+    )
+    _, created_again = write_prefs_template(home=tmp_path, overwrite=False)
+    assert created_again is False
+
+    prefs, loaded_path = load_init_preferences(home=tmp_path)
+    assert loaded_path == path
+    assert prefs.python_version == "3.12"
+    assert prefs.python_layout == "flat"
+    assert prefs.python_extra_dirs == ("tests", "scripts")
+    assert prefs.python_create_venv is False
+    assert prefs.python_create_readme is False
+    assert prefs.python_initial_commit is False
+    assert prefs.react_typescript is True
