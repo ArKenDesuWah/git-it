@@ -6,9 +6,10 @@
 
 ## ✨ 核心特色
 
-- **智慧入口導航**：
-  - **在 Git 倉庫內**：依序引導選檔暫存、填寫 Gitmoji＋必填小寫 Scope 的提交訊息、安全推送至遠端，或一鍵 Publish 至 GitHub。
-  - **在非 Git 倉庫內**：自動提供「📥 複製現有的 GitHub 遠端專案（支援公開／私有倉庫）」或「✨ 建立全新的 `uv` Python 專案（若系統未安裝 `uv`，可自動降級為 `git init`，並支援一鍵建立 `.venv`）」。
+- **單一指令全互動總控台（免背指令）**：
+  - 只需要記住一個指令：**`gitit`**。
+  - **在 Git 倉庫內**：自動偵測目前狀態並將最相關動作設為預設第一項（暫存提交變更、推送未同步提交、一鍵 Publish 至 GitHub 或查看提交紀錄），同時常駐 **查看紀錄 (Log)** 與 **設定管理 (Config)** 入口。
+  - **在非 Git 倉庫內**：提供「📥 複製現有 GitHub 專案」、「✨ 建立全新 `uv` Python 專案（無 `uv` 自動降級 `git init`，可選 `.venv`）」以及「⚙️ 設定與 Token 管理」。
 - **精準暫存區同步與完整檔名支援**：
   - 採用 `git status --porcelain=v1 -z -uall`，正確解析子資料夾未追蹤檔案、空白與中文檔名，以及重新命名檔案（`old -> new`）。
   - 暫存區與勾選清單精準同步：取消勾選原本已暫存的檔案時，會自動執行 unstage，避免誤送非預期變更。
@@ -16,8 +17,8 @@
   - 採用 `questionary`（基於 `prompt_toolkit`），在 Windows、macOS 與 Linux 終端機皆可穩定操作方向鍵與空白鍵勾選。
 - **安全優先的 Git 操作**：
   - 所有子程序皆以參數列表傳遞（避免 Shell Injection），不含任何強制覆蓋或自動 rebase；禁止對尚未有任何 Commit 的空倉庫誤觸 Publish；未設定 upstream 的新分支會自動引導 `git push -u origin <branch>`；遠端落後遭拒時則引導安全執行標準 `git pull`。
-- **互動式歷史紀錄瀏覽（`gitit log`）**：
-  - 以互動選單檢視最近 Commit、展開完整訊息與 `--stat` 變更統計、按需檢視完整 diff，並支援 `--type`、`--search`、`--all`、`-n/--limit` 與 `--plain` 輸出。
+- **免背參數的互動式歷史紀錄瀏覽**：
+  - 直接從 `gitit` 主選單（或 `gitit log` 捷徑）檢視最近 Commit、展開完整訊息與 `--stat` 統計、按需展開完整 diff，並可透過選單互動篩選 Commit 類型、關鍵字與分支範圍。
 - **按需檢查的 GitHub 設定**：
   - 日常本地 Commit 與 Push 完全不需設定 Token；僅在使用私有倉庫 Clone 或一鍵 Publish 等 GitHub API 功能時才會檢查並引導設定。
 
@@ -131,18 +132,20 @@ uv tool install --editable . --force
 
 ## 🐙 使用方式
 
-在任意資料夾的終端機中輸入：
+在任意資料夾的終端機中，只需要記住一個指令：
 
 ```bash
 gitit
 ```
 
-其他常用指令與旗標：
+`gitit` 會自動偵測環境並開啟情境主選單，將最可能需要執行的動作預選在第一項（Commit、Push、Publish、Log、Config、Clone 或建立專案）。
+
+進階捷徑指令（選用，適合腳本或直接跳轉）：
 
 ```bash
 gitit --help                       # 檢視使用說明與可用子命令
 gitit --version                    # 顯示目前安裝版本
-gitit log                          # 互動式查看 Commit 歷史紀錄
+gitit log                          # 直接開啟互動式 Commit 歷史紀錄
 gitit log -n 10 --type feat        # 依 Commit 類型篩選最近紀錄
 gitit log --all --search cli       # 跨分支依關鍵字搜尋
 gitit log --plain                  # 純文字輸出（方便複製或 pipe）

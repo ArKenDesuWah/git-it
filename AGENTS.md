@@ -20,10 +20,11 @@ This file captures `gitit`-specific architecture boundaries, commands, and contr
 
 ## Core Contracts & Invariants
 
-1. **Commit format**: `<gitmoji> <type>(<scope>): <description>` with a required, lowercase conceptual scope. Initial commits suggest defaults (`🎉 init(init): initial commit`) without locking the type.
-2. **Git safety**: Never use shell string commands, force push, destructive reset, or automatic rebase. Refuse Publish on 0-commit repositories. Unchecking a previously staged file must unstage it (`git reset HEAD --` or `git rm --cached --` when no `HEAD`).
-3. **Config**: Check `GITHUB_TOKEN` on demand (Clone / Publish only). Never print raw tokens in logs or `gitit config`.
-4. **Tests at seams**: Keep tests in `tests/` targeting public module interfaces (`commit_rules`, `config`, `git_ops`, `github_api`, `workflows`, `cli`) using real `tmp_path` Git repos and fake UI/HTTP adapters.
+1. **Zero-memorization UX**: Plain `gitit` must act as a context-aware interactive hub exposing all core capabilities (Commit, Push, Publish, Log with interactive filtering, Config, Clone, Create Project) without requiring users to remember subcommands or flags. Subcommands (`gitit log`, `gitit config`) remain optional shortcuts.
+2. **Commit format**: `<gitmoji> <type>(<scope>): <description>` with a required, lowercase conceptual scope. Initial commits suggest defaults (`🎉 init(init): initial commit`) without locking the type.
+3. **Git safety**: Never use shell string commands, force push, destructive reset, or automatic rebase. Refuse Publish on 0-commit repositories. Unchecking a previously staged file must unstage it (`git reset HEAD --` or `git rm --cached --` when no `HEAD`).
+4. **Config**: Check `GITHUB_TOKEN` on demand (Clone / Publish only). Never print raw tokens in logs or `gitit config`.
+5. **Tests at seams**: Keep tests in `tests/` targeting public module interfaces (`commit_rules`, `config`, `git_ops`, `github_api`, `workflows`, `cli`) using real `tmp_path` Git repos and fake UI/HTTP adapters.
 
 ## Canonical Validation Commands
 
