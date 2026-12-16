@@ -85,3 +85,21 @@ def test_write_env_template_does_not_overwrite_existing_by_default(tmp_path):
     assert path2 == path
     assert created2 is False
     assert path.read_text(encoding="utf-8") == "GITHUB_TOKEN=real_secret\n"
+
+
+def test_load_config_ignores_unreadable_env_files(tmp_path, monkeypatch):
+    cwd = tmp_path / "repo"
+    home = tmp_path / "home"
+    cwd.mkdir()
+    home.mkdir()
+
+    def raise_perm(_self):
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr("pathlib.Path.exists", raise_perm)
+    monkeypatch.setattr("pathlib.Path.is_file", raise_perm)
+
+    snapshot = load_config(cwd=cwd, home=home, environ={"GITHUB_USERNAME": "env_user"})
+    assert snapshot.username == "env_user"
+    assert snapshot.token is None
+    assert snapshot.loaded_from == ()
