@@ -13,7 +13,7 @@ from gitit.commit_rules import (
     validate_scope,
 )
 from gitit.config import ConfigSnapshot, write_env_template
-from gitit.git_ops import ChangedFile, GitClient, GitCommandError
+from gitit.git_ops import ChangedFile, CommitDetail, CommitEntry, GitClient, GitCommandError
 from gitit.github_api import CreateRepoResult, FetchReposResult
 from gitit.ui import Choice, Prompter, format_changed_file_label
 
@@ -425,6 +425,104 @@ def run_config_workflow(
     if not config.global_config_path.exists():
         _offer_env_template_creation(ui, config)
     return 0
+
+
+def format_log_line(entry: CommitEntry) -> str:
+    """Format a compact single-line summary for `gitit log`."""
+    refs_part = f"({entry.refs}) " if entry.refs else ""
+    return f"{entry.short_hash}  {entry.iso_date}  {refs_part}{entry.subject}"
+
+
+def _print_commit_detail(ui: Prompter, detail: CommitDetail) -> None:
+    divider = "─" * 60
+    ui.info(f"\n{divider}")
+    ui.info(f"Commit : {detail.full_hash}")
+    if detail.refs:
+        ui.info(f"Refs   : {detail.refs}")
+    ui.info(f"Author : {detail.author}")
+    ui.info(f"Date   : {detail.iso_date}")
+    ui.info("")
+    ui.info(detail.body)
+    if detail.stat:
+        ui.info("\n變更統計：")
+        ui.info(detail.stat)
+    ui.info(f"{divider}\n")
+
+
+def run_log_workflow(
+    ui: Prompter,
+    git: GitClient,
+    *,
+    limit: int = 20,
+    all_branches: bool = False,
+    commit_type: str | None = None,
+    search: str | None = None,
+    plain: bool = False,
+) -> int:
+    """Inspect repository commit history interactively or in plain-text mode."""
+    if not git.is_repository():
+        ui.warning("⚠️ 目前目錄不是 Git 倉庫，無法查看提交紀錄。")
+        return 1
+
+    if not git.has_commits():
+        ui.info("ℹ️ 目前倉庫尚未有任何 Commit 紀錄。")
+        return 0
+
+    entries = git.get_commit_log(
+        limit=limit,
+        all_branches=all_branches,
+        commit_type=commit_type,
+        search=search,
+    )
+    if not entries:
+        ui.info("ℹ️ 找不到符合條件的 Commit 紀錄。")
+        return 0
+
+    if plain:
+        for entry in entries:
+            ui.info(format_log_line(entry))
+        return 0
+
+    ui.info(f"🐙 [gitit] Commit 歷史紀錄（顯示 {len(entries)} 筆）")
+    choices = [Choice(label=format_log_line(entry), value=entry.full_hash) for entry in entries]
+    choices.append(Choice(label="👋 離開", value="__exit__"))
+
+    while True:
+        selected = ui.select("請選擇要檢視的 Commit", choices)
+        if selected in (None, "__exit__"):
+            return 0
+
+        detail = git.get_commit_detail(selected)
+        _print_commit_detail(ui, detail)
+
+        action = ui.select(
+            "下一步操作",
+            [
+                Choice("📄 查看完整 diff", "diff"),
+                Choice("↩️ 返回 Commit 清單", "back"),
+                Choice("👋 離開", "exit"),
+            ],
+            default="back",
+        )
+        if action == "diff":
+            diff_text = git.get_commit_diff(selected)
+            if diff_text:
+                ui.info(f"\n{diff_text}\n")
+            else:
+                ui.info("ℹ️ 此 Commit 沒有檔案內容差異。")
+
+            post_diff = ui.select(
+                "檢視完畢，接下來要？",
+                [
+                    Choice("↩️ 返回 Commit 清單", "back"),
+                    Choice("👋 離開", "exit"),
+                ],
+                default="back",
+            )
+            if post_diff != "back":
+                return 0
+        elif action != "back":
+            return 0
 
 
 def run_smart_workflow(

@@ -187,3 +187,65 @@ def test_push_command_and_non_fast_forward_detection(tmp_path, monkeypatch):
     assert rej_res.ok is False
     assert rej_res.rejected_non_fast_forward is True
     assert recorded_cmds[1] == ["git", "push"]
+
+
+def test_get_commit_log_empty_repo_returns_empty_list(tmp_path):
+    repo = tmp_path / "empty"
+    client = _init_repo(repo)
+    assert client.get_commit_log() == []
+
+
+def test_get_commit_log_filtering_all_branches_and_detail_diff(tmp_path):
+    repo = tmp_path / "repo"
+    client = _init_repo(repo)
+
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    client.commit("🎉 init(init): initial commit | with pipe")
+
+    (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    client.commit("✨ feat(cli): add search support")
+
+    (repo / "notes.md").write_text("mentions feat(cli): in docs\n", encoding="utf-8")
+    _git(repo, "add", "notes.md")
+    client.commit("📝 docs(readme): mention feat(cli): in text")
+
+    # Create a side branch with its own commit
+    _git(repo, "checkout", "-b", "side-branch")
+    (repo / "side.txt").write_text("side\n", encoding="utf-8")
+    _git(repo, "add", "side.txt")
+    client.commit("🐛 fix(side): fix side issue")
+    _git(repo, "checkout", "main")
+
+    # Default log on main has 3 commits, newest first
+    main_log = client.get_commit_log(limit=10)
+    assert len(main_log) == 3
+    assert main_log[0].subject == "📝 docs(readme): mention feat(cli): in text"
+    assert main_log[2].subject == "🎉 init(init): initial commit | with pipe"
+    assert "main" in main_log[0].refs
+
+    # --all includes side-branch commit
+    all_log = client.get_commit_log(limit=10, all_branches=True)
+    assert len(all_log) == 4
+    assert any("side-branch" in entry.refs for entry in all_log)
+
+    # --type feat matches only the actual feat commit, not docs mentioning feat(cli):
+    feat_log = client.get_commit_log(limit=10, commit_type="feat")
+    assert [e.subject for e in feat_log] == ["✨ feat(cli): add search support"]
+
+    # --search finds keyword case-insensitively
+    search_log = client.get_commit_log(limit=10, search="SEARCH")
+    assert [e.subject for e in search_log] == ["✨ feat(cli): add search support"]
+
+    # Detail and diff inspection on the feat commit
+    target_sha = feat_log[0].full_hash
+    detail = client.get_commit_detail(target_sha)
+    assert detail.full_hash == target_sha
+    assert detail.author == "Test User"
+    assert "✨ feat(cli): add search support" in detail.body
+    assert "app.py" in detail.stat
+
+    diff = client.get_commit_diff(target_sha)
+    assert "-x = 1" in diff
+    assert "+x = 2" in diff
