@@ -4,6 +4,7 @@ from gitit.commit_rules import (
     COMMIT_TYPES,
     FIRST_COMMIT_DEFAULTS,
     format_commit_message,
+    matches_commit_type,
     normalize_scope,
     validate_description,
     validate_scope,
@@ -56,3 +57,19 @@ def test_first_commit_defaults_produce_valid_commit_message():
         FIRST_COMMIT_DEFAULTS.message,
     )
     assert msg == "🎉 init(init): initial commit"
+
+
+@pytest.mark.parametrize(
+    ("subject", "commit_type", "expected"),
+    [
+        ("✨ feat(cli): add log command", "feat", True),
+        ("✨ feat: add log command", "feat", True),
+        ("feat(core): plain conventional commit", "feat", True),
+        ("🐛 fix(git): handle rename", "FIX", True),
+        ("♻️ refactor(ui): extract adapter", "refactor", True),
+        ("📝 docs(readme): mention feat(cli): usage", "feat", False),
+        ("🐛 fix(feature): adjust button", "feat", False),
+    ],
+)
+def test_matches_commit_type(subject, commit_type, expected):
+    assert matches_commit_type(subject, commit_type) is expected

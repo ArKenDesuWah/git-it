@@ -7,6 +7,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from gitit.commit_rules import matches_commit_type
+
+_UNIT_SEP = "\x1f"
+_RECORD_SEP = "\x1e"
+
 
 class GitCommandError(RuntimeError):
     """Raised when a Git or scaffolding subprocess fails."""
@@ -78,6 +83,32 @@ class PullResult:
     ok: bool
     stdout: str = ""
     stderr: str = ""
+
+
+@dataclass(frozen=True)
+class CommitEntry:
+    """Summary entry parsed from `git log`."""
+
+    full_hash: str
+    short_hash: str
+    author: str
+    relative_date: str
+    iso_date: str
+    refs: str
+    subject: str
+
+
+@dataclass(frozen=True)
+class CommitDetail:
+    """Detailed metadata and stat summary for a single commit."""
+
+    full_hash: str
+    short_hash: str
+    author: str
+    iso_date: str
+    refs: str
+    body: str
+    stat: str
 
 
 def parse_porcelain_z(raw: str) -> list[ChangedFile]:
@@ -307,3 +338,94 @@ class GitClient:
 
     def create_uv_venv(self, target_dir: Path) -> None:
         self._run(["uv", "venv"], cwd=target_dir)
+
+    def get_commit_log(
+        self,
+        *,
+        limit: int = 20,
+        all_branches: bool = False,
+        commit_type: str | None = None,
+        search: str | None = None,
+    ) -> list[CommitEntry]:
+        """Query structured commit history with optional branch, type, and keyword filters."""
+        if limit <= 0:
+            raise ValueError("limit 必須為大於 0 的整數。")
+        if not self.has_commits():
+            return []
+
+        clean_type = commit_type.strip() if commit_type else ""
+        clean_search = search.strip() if search else ""
+
+        fmt = "%H%x1f%h%x1f%an%x1f%cr%x1f%cs%x1f%D%x1f%s%x1e"
+        cmd: list[str] = ["git", "log", f"--format={fmt}"]
+        if all_branches:
+            cmd.append("--all")
+
+        grep_terms: list[str] = []
+        if clean_type:
+            grep_terms.append(clean_type)
+        if clean_search:
+            grep_terms.append(clean_search)
+
+        if grep_terms:
+            cmd.extend(["--fixed-strings", "--regexp-ignore-case"])
+            if len(grep_terms) > 1:
+                cmd.append("--all-match")
+            for term in grep_terms:
+                cmd.append(f"--grep={term}")
+
+        if not clean_type:
+            cmd.append(f"-n{limit}")
+
+        result = self._run(cmd, check=False)
+        if result.returncode != 0 or not result.stdout:
+            return []
+
+        entries: list[CommitEntry] = []
+        for raw_record in result.stdout.split(_RECORD_SEP):
+            record = raw_record.lstrip("\r\n")
+            if not record:
+                continue
+            fields = record.split(_UNIT_SEP)
+            if len(fields) != 7:
+                continue
+            entry = CommitEntry(
+                full_hash=fields[0],
+                short_hash=fields[1],
+                author=fields[2],
+                relative_date=fields[3],
+                iso_date=fields[4],
+                refs=fields[5].strip(),
+                subject=fields[6],
+            )
+            if clean_type and not matches_commit_type(entry.subject, clean_type):
+                continue
+            entries.append(entry)
+            if len(entries) >= limit:
+                break
+
+        return entries
+
+    def get_commit_detail(self, commit_hash: str) -> CommitDetail:
+        """Fetch full metadata, commit message body, and `--stat` summary for a commit."""
+        meta_fmt = "%H%x1f%h%x1f%an%x1f%cs%x1f%D%x1f%B"
+        meta_res = self._run(["git", "show", "--no-patch", f"--format={meta_fmt}", commit_hash])
+        fields = meta_res.stdout.split(_UNIT_SEP, 5)
+        if len(fields) != 6:
+            raise GitCommandError(f"無法解析 Commit 資訊：{commit_hash}")
+
+        stat_res = self._run(["git", "show", "--stat", "--format=", commit_hash])
+        return CommitDetail(
+            full_hash=fields[0].strip(),
+            short_hash=fields[1].strip(),
+            author=fields[2].strip(),
+            iso_date=fields[3].strip(),
+            refs=fields[4].strip(),
+            body=fields[5].strip(),
+            stat=stat_res.stdout.strip(),
+        )
+
+    def get_commit_diff(self, commit_hash: str) -> str:
+        """Return the unified patch diff for a single commit."""
+        res = self._run(["git", "show", "--format=", "--patch", commit_hash])
+        return res.stdout.strip()

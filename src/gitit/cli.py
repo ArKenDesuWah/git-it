@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 
 from gitit import __version__
@@ -10,7 +11,17 @@ from gitit.config import load_config
 from gitit.git_ops import GitClient, GitCommandError
 from gitit.github_api import GitHubClient
 from gitit.ui import QuestionaryUI
-from gitit.workflows import run_config_workflow, run_smart_workflow
+from gitit.workflows import run_config_workflow, run_log_workflow, run_smart_workflow
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("必須為正整數。") from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError("必須為大於 0 的正整數。")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,6 +49,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="直接建立全域設定檔範本（若已存在則不覆蓋）",
     )
 
+    log_parser = subparsers.add_parser(
+        "log",
+        help="互動式查看 Git Commit 歷史紀錄與差異",
+    )
+    log_parser.add_argument(
+        "-n",
+        "--limit",
+        type=_positive_int,
+        default=20,
+        help="最多顯示的 Commit 筆數（預設：20）",
+    )
+    log_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="包含所有分支與標籤的 Commit 紀錄",
+    )
+    log_parser.add_argument(
+        "--type",
+        dest="commit_type",
+        help="依 Conventional Commit 類型篩選（例如 feat、fix、refactor）",
+    )
+    log_parser.add_argument(
+        "--search",
+        help="依 Commit 訊息關鍵字篩選（不分大小寫）",
+    )
+    log_parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="以純文字列表輸出，不進入互動選單",
+    )
+
     return parser
 
 
@@ -47,15 +89,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     ui = QuestionaryUI()
-    config = load_config()
 
     try:
         if args.command == "config":
-            return run_config_workflow(ui=ui, config=config, init_only=bool(args.init))
+            return run_config_workflow(ui=ui, config=load_config(), init_only=bool(args.init))
 
         git = GitClient()
+        if args.command == "log":
+            is_interactive_tty = sys.stdin.isatty() and sys.stdout.isatty()
+            use_plain = bool(args.plain) or not is_interactive_tty
+            return run_log_workflow(
+                ui=ui,
+                git=git,
+                limit=args.limit,
+                all_branches=bool(args.all),
+                commit_type=args.commit_type,
+                search=args.search,
+                plain=use_plain,
+            )
+
         github = GitHubClient()
-        return run_smart_workflow(ui=ui, git=git, github=github, config=config)
+        return run_smart_workflow(ui=ui, git=git, github=github, config=load_config())
     except KeyboardInterrupt:
         ui.info("\n👋 已中斷操作。")
         return 0

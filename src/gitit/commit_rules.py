@@ -94,3 +94,12 @@ def format_commit_message(commit_type: str, scope: str, description: str) -> str
     normalized_scope = normalize_scope(scope)
     normalized_desc = description.strip()
     return f"{commit_type.strip()}({normalized_scope}): {normalized_desc}"
+
+
+def matches_commit_type(subject: str, commit_type: str) -> bool:
+    """Return True if a commit subject starts with the given commit type (with optional gitmoji)."""
+    normalized = commit_type.strip().lower()
+    if not normalized:
+        return False
+    pattern = rf"^[^a-zA-Z0-9]*{re.escape(normalized)}(?:\([^)]+\))?!?:"
+    return re.match(pattern, subject.strip(), flags=re.IGNORECASE) is not None

@@ -8,7 +8,7 @@ from gitit.config import ConfigSnapshot, load_config
 from gitit.git_ops import GitClient, PushResult
 from gitit.github_api import CreateRepoResult, FetchReposResult, GitHubRepo
 from gitit.ui import Choice
-from gitit.workflows import run_config_workflow, run_smart_workflow
+from gitit.workflows import run_config_workflow, run_log_workflow, run_smart_workflow
 
 
 class FakeUI:
@@ -295,3 +295,68 @@ def test_non_repo_clone_reports_401_downgrade_and_clones(tmp_path, monkeypatch):
     assert code == 0
     assert cloned == [("https://github.com/alice/demo-repo.git", workdir / "demo-repo")]
     assert any("降級" in msg for msg in ui.messages)
+
+
+def test_log_workflow_warns_outside_git_repo(tmp_path):
+    plain_dir = tmp_path / "not-a-repo"
+    plain_dir.mkdir()
+    ui = FakeUI()
+
+    code = run_log_workflow(ui=ui, git=GitClient(cwd=plain_dir))
+
+    assert code == 1
+    assert any("不是 Git 倉庫" in msg for msg in ui.messages)
+
+
+def test_log_workflow_handles_empty_repo_gracefully(tmp_path):
+    repo = tmp_path / "empty"
+    git = _init_repo(repo)
+    ui = FakeUI()
+
+    code = run_log_workflow(ui=ui, git=git)
+
+    assert code == 0
+    assert ui.select_prompts == []
+    assert any("尚未有任何 Commit" in msg for msg in ui.messages)
+
+
+def test_log_workflow_plain_mode_prints_without_prompts(tmp_path):
+    repo = tmp_path / "repo"
+    git = _init_repo(repo)
+    (repo / "a.txt").write_text("1\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    git.commit("🎉 init(init): initial commit")
+
+    ui = FakeUI()
+    code = run_log_workflow(ui=ui, git=git, plain=True)
+
+    assert code == 0
+    assert ui.select_prompts == []
+    assert len(ui.messages) == 1
+    assert "🎉 init(init): initial commit" in ui.messages[0]
+    assert "main" in ui.messages[0]
+
+
+def test_log_workflow_interactive_detail_diff_and_back_loop(tmp_path):
+    repo = tmp_path / "repo"
+    git = _init_repo(repo)
+    (repo / "app.py").write_text("v = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    git.commit("🎉 init(init): initial commit")
+
+    (repo / "app.py").write_text("v = 2\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    git.commit("✨ feat(core): bump value")
+
+    latest_hash = git.get_commit_log(limit=1)[0].full_hash
+    # Select latest commit -> inspect diff -> return to list -> exit
+    ui = FakeUI(selects=[latest_hash, "diff", "back", "__exit__"])
+
+    code = run_log_workflow(ui=ui, git=git, plain=False)
+
+    assert code == 0
+    output = "\n".join(ui.messages)
+    assert latest_hash in output
+    assert "app.py" in output
+    assert "-v = 1" in output
+    assert "+v = 2" in output
