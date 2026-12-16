@@ -1,6 +1,6 @@
 # 🐙 gitit
 
-> 整合 Conventional Commits 與 Gitmoji 的互動式 Git 命令列工具。
+> Get it done — 整合 **多類型專案初始化（Init）**、**Git / GitHub 工作流** 與 **Python（`uv`）環境管理** 的單一入口互動式開發基礎工具。
 
 [![English](https://img.shields.io/badge/Language-English-gray?style=flat-square)](./README.md) [![繁體中文](https://img.shields.io/badge/語言-繁體中文-6C5CE7?style=flat-square)](./README.tw-HK.md)
 
@@ -8,8 +8,13 @@
 
 - **單一指令全互動總控台（免背指令）**：
   - 只需要記住一個指令：**`gitit`**。
-  - **在 Git 倉庫內**：自動偵測目前狀態並將最相關動作設為預設第一項（暫存提交變更、推送未同步提交、一鍵 Publish 至 GitHub 或查看提交紀錄），同時常駐 **查看紀錄 (Log)** 與 **設定管理 (Config)** 入口。
-  - **在非 Git 倉庫內**：提供「📥 複製現有 GitHub 專案」、「✨ 建立全新 `uv` Python 專案（無 `uv` 自動降級 `git init`，可選 `.venv`）」以及「⚙️ 設定與 Token 管理」。
+  - **在 Git 倉庫內**：自動偵測目前狀態並將最相關動作設為預設第一項（暫存提交變更、推送未同步提交、一鍵 Publish 至 GitHub 或查看提交紀錄），同時常駐 **查看紀錄 (Log)**、**設定與偏好管理 (Config)**，並在 Python 專案內自動解鎖 **📦 Python / `uv` 環境與套件管理**。
+  - **在非 Git 倉庫內**：提供「📥 複製現有 GitHub 專案」、「✨ 建立全新專案（Python/`uv`、Zero-build 靜態網頁、React+Vite、空白 Git）」以及「⚙️ 設定與偏好管理」。
+- **多類型專案初始化與個人偏好檔（`~/.config/gitit/config.toml`）**：
+  - 支援 **Python（`uv`）**（預設最新 Python 3.13、`src/<package>/` 套件結構不殘留根目錄 `main.py` 或平坦腳本結構、自動寫入 `hatchling`／`[tool.uv]`／可選 CLI `[project.scripts]` 與 `.venv`）、**Zero-build 靜態網頁**、**React + Vite**（預設 JS/JSX、可選 TS）與 **通用空白 Git 專案**。
+  - 建立時可自由勾選額外資料夾（`tests/`、`docs/`、`scripts/` 等），並將個人慣用預設值存在本機 `~/.config/gitit/config.toml`（不進專案 Git）。
+- **整合 Python / `uv` 常用管理（附危險操作確認）**：
+  - 偵測到 `pyproject.toml` 時自動顯示：`uv add`、`uv remove`、`uv sync --dev`、`uv venv`、以及本機全域可編輯安裝（僅偵測到 `[project.scripts]` 時顯示）；凡涉及移除套件、重建既有 `.venv` 或 `--force` 覆寫安裝一律先請使用者明確確認。
 - **精準暫存區同步與完整檔名支援**：
   - 採用 `git status --porcelain=v1 -z -uall`，正確解析子資料夾未追蹤檔案、空白與中文檔名，以及重新命名檔案（`old -> new`）。
   - 暫存區與勾選清單精準同步：取消勾選原本已暫存的檔案時，會自動執行 unstage，避免誤送非預期變更。
@@ -33,9 +38,9 @@
    - **macOS / Linux**：`~/.config/gitit/.env`
 4. 舊版相容路徑：`~/.env`（若未建立標準全域檔時只讀相容並提示遷移）
 
-### 快速建立設定檔
+### 快速建立設定與偏好檔
 
-執行以下指令即可自動建立全域設定檔範本：
+執行以下指令（或透過 `gitit` ➡️ `⚙️ 設定與偏好管理`）即可一併建立全域認證檔（`~/.config/gitit/.env`）與專案初始化偏好檔（`~/.config/gitit/config.toml`）：
 
 ```bash
 gitit config --init
@@ -145,12 +150,13 @@ gitit
 ```bash
 gitit --help                       # 檢視使用說明與可用子命令
 gitit --version                    # 顯示目前安裝版本
+gitit init                         # 直接進入多類型專案建立精靈
 gitit log                          # 直接開啟互動式 Commit 歷史紀錄
 gitit log -n 10 --type feat        # 依 Commit 類型篩選最近紀錄
 gitit log --all --search cli       # 跨分支依關鍵字搜尋
 gitit log --plain                  # 純文字輸出（方便複製或 pipe）
-gitit config                       # 檢視設定來源與生效狀態
-gitit config --init                # 建立 ~/.config/gitit/.env 設定檔範本
+gitit config                       # 檢視認證來源與初始化偏好狀態
+gitit config --init                # 建立 ~/.config/gitit/.env 與 config.toml 範本
 ```
 
 ## 🧪 開發與驗證指令
