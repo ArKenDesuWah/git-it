@@ -127,24 +127,27 @@ class WorkspaceRootDialog(QDialog):
         path_row.addWidget(browse_btn)
         form.addRow("資料夾路徑：", path_row)
 
-        self._mode_combo = QComboBox()
-        self._mode_combo.addItem(
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem(
             "categorized（兩層：<root>/<category>/<project>）",
-            RootScanMode.CATEGORIZED,
+            RootScanMode.CATEGORIZED.value,
         )
-        self._mode_combo.addItem("flat（單層：<root>/<project>）", RootScanMode.FLAT)
-        self._mode_combo.addItem("recursive（遞迴掃描，遇專案特徵即停）", RootScanMode.RECURSIVE)
+        self.mode_combo.addItem("flat（單層：<root>/<project>）", RootScanMode.FLAT.value)
+        self.mode_combo.addItem(
+            "recursive（遞迴掃描，遇專案特徵即停）",
+            RootScanMode.RECURSIVE.value,
+        )
         if existing:
-            idx = self._mode_combo.findData(existing.mode)
+            idx = self.mode_combo.findData(existing.mode.value)
             if idx >= 0:
-                self._mode_combo.setCurrentIndex(idx)
-        self._mode_combo.currentIndexChanged.connect(self._sync_mode_fields)
-        form.addRow("資料夾結構模式：", self._mode_combo)
+                self.mode_combo.setCurrentIndex(idx)
+        self.mode_combo.currentIndexChanged.connect(self._sync_mode_fields)
+        form.addRow("資料夾結構模式：", self.mode_combo)
 
-        self._depth_spin = QSpinBox()
-        self._depth_spin.setRange(1, 6)
-        self._depth_spin.setValue(existing.max_depth if existing else 2)
-        form.addRow("最大掃描深度：", self._depth_spin)
+        self.depth_spin = QSpinBox()
+        self.depth_spin.setRange(1, 6)
+        self.depth_spin.setValue(existing.max_depth if existing else 2)
+        form.addRow("最大掃描深度：", self.depth_spin)
 
         self._default_cat_edit = QLineEdit(
             existing.default_category if existing else DEFAULT_CATEGORY
@@ -187,8 +190,8 @@ class WorkspaceRootDialog(QDialog):
             self._path_edit.setText(picked)
 
     def _sync_mode_fields(self) -> None:
-        mode = self._mode_combo.currentData()
-        self._depth_spin.setEnabled(mode == RootScanMode.RECURSIVE)
+        raw_mode = str(self.mode_combo.currentData() or "")
+        self.depth_spin.setEnabled(raw_mode == RootScanMode.RECURSIVE.value)
 
     def _on_accept(self) -> None:
         if not self._path_edit.text().strip():
@@ -203,14 +206,16 @@ class WorkspaceRootDialog(QDialog):
         markers = tuple(
             item.strip() for item in self._markers_edit.text().split(",") if item.strip()
         )
-        mode = self._mode_combo.currentData()
-        if not isinstance(mode, RootScanMode):
+        raw_mode = str(self.mode_combo.currentData() or RootScanMode.CATEGORIZED.value)
+        try:
+            mode = RootScanMode(raw_mode)
+        except ValueError:
             mode = RootScanMode.CATEGORIZED
         return WorkspaceRoot(
             id=self._existing_id,
             path=self._path_edit.text().strip(),
             mode=mode,
-            max_depth=int(self._depth_spin.value()),
+            max_depth=int(self.depth_spin.value()),
             default_category=self._default_cat_edit.text().strip() or DEFAULT_CATEGORY,
             exclude_patterns=excludes,
             project_markers=markers or DEFAULT_PROJECT_MARKERS,

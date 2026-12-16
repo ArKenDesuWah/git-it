@@ -436,8 +436,14 @@ QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTextEdit {{
     selection-color: {t.accent_text};
 }}
 
-QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {{
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QSpinBox:focus {{
     border: 1px solid {t.accent_primary};
+}}
+
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
+    background-color: {t.bg_surface};
+    color: {t.text_muted};
+    border: 1px solid {t.border_subtle};
 }}
 
 QPlainTextEdit#diffViewer, QPlainTextEdit#statViewer {{

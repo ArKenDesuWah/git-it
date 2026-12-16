@@ -10,6 +10,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt
 
+from gitit.desktop.dialogs import WorkspaceRootDialog
 from gitit.desktop.main_window import DevManagerWindow
 from gitit.desktop.settings_dialog import SettingsDialog
 from gitit.git_ops import GitClient
@@ -269,17 +270,43 @@ def test_settings_dialog_renames_category_and_migrates_overrides(
     cfg = WorkspaceConfig(
         categories=(CategoryDef(id="OldCat", label="OldCat", order=0),),
         project_overrides={proj_key: ProjectOverride(category="OldCat", pinned=True)},
-        tools=ToolsConfig(default_terminal=TerminalProfile.CMD),
+        tools=ToolsConfig(default_terminal=TerminalProfile.WT),
     )
     dlg = SettingsDialog(cfg)
     qtbot.addWidget(dlg)
 
     assert dlg.rename_category(0, "NewCat") is True
+    assert dlg.select_default_terminal(TerminalProfile.CMD) is True
     updated = dlg.result_config()
     assert [c.label for c in updated.categories] == ["NewCat"]
     assert updated.project_overrides[proj_key].category == "NewCat"
     assert updated.project_overrides[proj_key].pinned is True
     assert updated.tools.default_terminal == TerminalProfile.CMD
+
+
+def test_workspace_root_dialog_persists_recursive_mode_and_depth(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    existing = WorkspaceRoot(
+        id="r1",
+        path=str(tmp_path),
+        mode=RootScanMode.CATEGORIZED,
+        max_depth=2,
+    )
+    dlg = WorkspaceRootDialog(existing=existing)
+    qtbot.addWidget(dlg)
+
+    # Switch from categorized -> recursive and bump max depth to 3
+    idx = dlg.mode_combo.findData(RootScanMode.RECURSIVE.value)
+    assert idx >= 0
+    dlg.mode_combo.setCurrentIndex(idx)
+    assert dlg.depth_spin.isEnabled() is True
+    dlg.depth_spin.setValue(3)
+
+    updated = dlg.result_root()
+    assert updated.mode == RootScanMode.RECURSIVE
+    assert updated.max_depth == 3
 
 
 def test_silent_refresh_preserves_user_checks_and_selected_file(

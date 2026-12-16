@@ -81,17 +81,17 @@ class SettingsDialog(QDialog):
         tabs = QTabWidget()
         layout.addWidget(tabs, 1)
 
-        tabs.addTab(self._build_workspaces_tab(), "Workspaces & Categories")
-        tabs.addTab(self._build_appearance_tab(), "Appearance & Theme")
+        tabs.addTab(self._build_workspaces_tab(), "Workspaces && Categories")
+        tabs.addTab(self._build_appearance_tab(), "Appearance && Theme")
         tabs.addTab(self._build_tools_tab(), "Quick Open Tools")
-        tabs.addTab(self._build_github_tab(), "GitHub & Init Prefs")
+        tabs.addTab(self._build_github_tab(), "GitHub && Init Prefs")
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
         save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
         if save_btn is not None:
-            save_btn.setText("Save & Apply")
+            save_btn.setText("Save && Apply")
             save_btn.setProperty("variant", "primary")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -226,10 +226,10 @@ class SettingsDialog(QDialog):
 
         form = QFormLayout()
         self._default_term_combo = QComboBox()
-        self._default_term_combo.addItem("Windows Terminal (wt)", TerminalProfile.WT)
-        self._default_term_combo.addItem("CMD (cmd.exe)", TerminalProfile.CMD)
-        self._default_term_combo.addItem("PowerShell (pwsh)", TerminalProfile.PWSH)
-        idx = self._default_term_combo.findData(self._base_config.tools.default_terminal)
+        self._default_term_combo.addItem("Windows Terminal (wt)", TerminalProfile.WT.value)
+        self._default_term_combo.addItem("CMD (cmd.exe)", TerminalProfile.CMD.value)
+        self._default_term_combo.addItem("PowerShell (pwsh)", TerminalProfile.PWSH.value)
+        idx = self._default_term_combo.findData(self._base_config.tools.default_terminal.value)
         if idx >= 0:
             self._default_term_combo.setCurrentIndex(idx)
 
@@ -412,22 +412,33 @@ class SettingsDialog(QDialog):
         )
         QMessageBox.information(self, "設定範本", msg)
 
+    def select_default_terminal(self, profile: TerminalProfile) -> bool:
+        """Select the default terminal profile in the Tools tab dropdown."""
+        idx = self._default_term_combo.findData(profile.value)
+        if idx < 0:
+            return False
+        self._default_term_combo.setCurrentIndex(idx)
+        return True
+
     def result_config(self) -> WorkspaceConfig:
         ordered_cats = tuple(
             CategoryDef(id=c.id, label=c.label, order=idx) for idx, c in enumerate(self._categories)
         )
         pack_raw = self._pack_edit.text().strip() or None
+        raw_term = str(
+            self._default_term_combo.currentData() or self._base_config.tools.default_terminal.value
+        )
+        try:
+            default_terminal = TerminalProfile(raw_term)
+        except ValueError:
+            default_terminal = self._base_config.tools.default_terminal
         return WorkspaceConfig(
             roots=tuple(self._roots),
             categories=ordered_cats,
             manual_projects=tuple(self._manual_projects),
             project_overrides=self._overrides,
             tools=ToolsConfig(
-                default_terminal=(
-                    self._default_term_combo.currentData()
-                    if isinstance(self._default_term_combo.currentData(), TerminalProfile)
-                    else self._base_config.tools.default_terminal
-                ),
+                default_terminal=default_terminal,
                 editor_command=_parse_cmd(
                     self._editor_edit.text(), self._base_config.tools.editor_command
                 ),

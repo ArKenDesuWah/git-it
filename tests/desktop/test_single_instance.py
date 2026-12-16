@@ -43,8 +43,9 @@ def test_single_instance_ipc_roundtrip_handler_rejection_and_unknown(qtbot: Any)
 
     try:
         proc = subprocess.Popen([sys.executable, "-c", child_code])
-        qtbot.waitUntil(lambda: len(received) == 3, timeout=6000)
-        assert proc.wait(timeout=5) == 0
+        # Keep pumping Qt events until child completes all 5 IPC requests (incl. r4/r5 rejections)
+        qtbot.waitUntil(lambda: proc.poll() is not None, timeout=8000)
+        assert proc.returncode == 0
         assert [msg["command"] for msg in received] == ["focus", "open_project", "apply_theme"]
     finally:
         server.close()
