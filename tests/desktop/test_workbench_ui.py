@@ -18,8 +18,11 @@ from gitit.workspace import (
     CategoryDef,
     ProjectOverride,
     RootScanMode,
+    TerminalProfile,
+    ToolsConfig,
     WorkspaceConfig,
     WorkspaceRoot,
+    load_workspace_config,
     normalize_project_key,
 )
 
@@ -61,7 +64,7 @@ def test_workbench_loads_repo_diffs_unstages_commits_and_switches_theme(
     (repo / "other.py").write_text("x = 2\n", encoding="utf-8")
     _git(repo, "add", "other.py")
 
-    launched: list[tuple[str, Path]] = []
+    launched: list[tuple[str, Path, Any]] = []
     cfg_path = tmp_path / "workspace.json"
     cfg = WorkspaceConfig(
         roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
@@ -70,9 +73,11 @@ def test_workbench_loads_repo_diffs_unstages_commits_and_switches_theme(
     window = DevManagerWindow(
         config=cfg,
         config_path=cfg_path,
-        editor_opener=lambda p, _t: launched.append(("editor", p)) or LaunchResult(ok=True),
-        terminal_opener=lambda p, _t: launched.append(("terminal", p)) or LaunchResult(ok=True),
-        explorer_opener=lambda p: launched.append(("explorer", p)) or LaunchResult(ok=True),
+        editor_opener=lambda p, _t: launched.append(("editor", p, None)) or LaunchResult(ok=True),
+        terminal_opener=lambda p, _t, profile=None: (
+            launched.append(("terminal", p, profile)) or LaunchResult(ok=True)
+        ),
+        explorer_opener=lambda p: launched.append(("explorer", p, None)) or LaunchResult(ok=True),
     )
     qtbot.addWidget(window)
 
@@ -112,6 +117,8 @@ def test_workbench_loads_repo_diffs_unstages_commits_and_switches_theme(
     assert window.active_changes[0].is_staged is False
 
     qtbot.waitUntil(lambda: window.history_view.commit_list.count() == 2, timeout=4000)
+    # Switch to History tab (commit detail loads lazily when History tab becomes visible)
+    window.tabs.setCurrentIndex(1)
     qtbot.waitUntil(
         lambda: "update greeting" in window.history_view.current_subject,
         timeout=4000,
@@ -122,9 +129,15 @@ def test_workbench_loads_repo_diffs_unstages_commits_and_switches_theme(
         timeout=4000,
     )
 
-    # Quick open routes through public trigger
+    # Quick open routes through public trigger (editor + explicit CMD profile) and records MRU
     window.trigger_quick_open("editor")
-    assert launched == [("editor", repo)]
+    window.trigger_quick_open("cmd")
+    assert launched == [
+        ("editor", repo, None),
+        ("terminal", repo, TerminalProfile.CMD),
+    ]
+    saved_cfg, _ = load_workspace_config(cfg_path)
+    assert saved_cfg.ui_state.recent_projects == (str(repo),)
 
     # Built-in theme toggle switches Dark -> Light
     assert window.active_tokens.mode == "dark"
@@ -256,6 +269,7 @@ def test_settings_dialog_renames_category_and_migrates_overrides(
     cfg = WorkspaceConfig(
         categories=(CategoryDef(id="OldCat", label="OldCat", order=0),),
         project_overrides={proj_key: ProjectOverride(category="OldCat", pinned=True)},
+        tools=ToolsConfig(default_terminal=TerminalProfile.CMD),
     )
     dlg = SettingsDialog(cfg)
     qtbot.addWidget(dlg)
@@ -265,3 +279,54 @@ def test_settings_dialog_renames_category_and_migrates_overrides(
     assert [c.label for c in updated.categories] == ["NewCat"]
     assert updated.project_overrides[proj_key].category == "NewCat"
     assert updated.project_overrides[proj_key].pinned is True
+    assert updated.tools.default_terminal == TerminalProfile.CMD
+
+
+def test_silent_refresh_preserves_user_checks_and_selected_file(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "projects"
+    repo = ws_root / "cat" / "demo"
+    _create_sample_repo(repo, dirty=True)
+    (repo / "other.py").write_text("x = 2\n", encoding="utf-8")
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
+    )
+    window = DevManagerWindow(config=cfg, config_path=tmp_path / "workspace.json")
+    qtbot.addWidget(window)
+
+    qtbot.waitUntil(lambda: window.changes_view.file_list.count() == 2, timeout=4000)
+
+    # User unchecks hello.py and selects other.py to inspect its diff
+    for idx in range(window.changes_view.file_list.count()):
+        item = window.changes_view.file_list.item(idx)
+        assert item is not None
+        if "hello.py" in item.text():
+            item.setCheckState(Qt.CheckState.Unchecked)
+        elif "other.py" in item.text():
+            window.changes_view.file_list.setCurrentRow(idx)
+
+    qtbot.waitUntil(
+        lambda: "+x = 2" in window.changes_view.diff_viewer.toPlainText(),
+        timeout=4000,
+    )
+
+    # User edits other.py in VS Code AND creates a new untracked file, then silent refresh runs
+    (repo / "other.py").write_text("x = 3\n", encoding="utf-8")
+    (repo / "extra.txt").write_text("new\n", encoding="utf-8")
+    window.refresh_active_project(silent=True)
+
+    qtbot.waitUntil(lambda: window.changes_view.file_list.count() == 3, timeout=4000)
+    qtbot.waitUntil(
+        lambda: "+x = 3" in window.changes_view.diff_viewer.toPlainText(),
+        timeout=4000,
+    )
+    # Previously unchecked hello.py stays unchecked, other.py stays checked & selected!
+    assert window.changes_view.selected_paths() == ["other.py"]
+    current_file = window.changes_view.current_changed_file()
+    assert current_file is not None
+    assert current_file.path == "other.py"
+
+    window.close()

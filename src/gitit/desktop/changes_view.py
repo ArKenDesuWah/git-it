@@ -333,27 +333,46 @@ class ChangesView(QWidget):
         self._busy = busy
         self._refresh_composer_state()
 
-    def set_changes(self, files: Sequence[ChangedFile], *, is_first_commit: bool = False) -> None:
+    def set_changes(
+        self,
+        files: Sequence[ChangedFile],
+        *,
+        is_first_commit: bool = False,
+        preserve_state: bool = False,
+    ) -> None:
+        prev_known = {item.path for item in self._files} if preserve_state else set()
+        prev_checked = set(self.selected_paths()) if preserve_state else set()
+        prev_current_path: str | None = None
+        if preserve_state:
+            curr_item = self.file_list.currentItem()
+            if curr_item is not None:
+                curr_changed = curr_item.data(_ROLE_CHANGED_FILE)
+                if isinstance(curr_changed, ChangedFile):
+                    prev_current_path = curr_changed.path
+        prev_scroll = self.file_list.verticalScrollBar().value() if preserve_state else 0
+
         self._files = list(files)
         self._is_first_commit = is_first_commit
         self._updating_list = True
+        restore_row = 0
         try:
             self.file_list.clear()
             has_any_staged = any(item.is_staged for item in self._files)
-            for item in self._files:
+            has_tracked = any(not f.is_untracked for f in self._files)
+            for idx, item in enumerate(self._files):
                 row = QListWidgetItem(item.display_path)
                 row.setFlags(
                     Qt.ItemFlag.ItemIsEnabled
                     | Qt.ItemFlag.ItemIsSelectable
                     | Qt.ItemFlag.ItemIsUserCheckable
                 )
-                if has_any_staged:
+                if preserve_state and item.path in prev_known:
+                    checked = item.path in prev_checked
+                elif has_any_staged:
                     checked = item.is_staged
                 elif is_first_commit:
                     checked = True
                 else:
-                    # Default-check tracked changes; also check untracked when no tracked exist
-                    has_tracked = any(not f.is_untracked for f in self._files)
                     checked = (not item.is_untracked) if has_tracked else True
                 row.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
                 row.setData(_ROLE_CHANGED_FILE, item)
@@ -363,6 +382,8 @@ class ChangesView(QWidget):
                     else item.display_path
                 )
                 self.file_list.addItem(row)
+                if prev_current_path is not None and item.path == prev_current_path:
+                    restore_row = idx
         finally:
             self._updating_list = False
 
@@ -382,11 +403,21 @@ class ChangesView(QWidget):
             self.desc_input.setText(FIRST_COMMIT_DEFAULTS.message)
 
         if has_files:
-            self.file_list.setCurrentRow(0)
+            self.file_list.setCurrentRow(restore_row)
+            if preserve_state:
+                self.file_list.verticalScrollBar().setValue(prev_scroll)
         else:
             self.clear_diff_preview()
 
         self._refresh_composer_state()
+
+    def current_changed_file(self) -> ChangedFile | None:
+        """Return the currently highlighted ChangedFile in the list, if any."""
+        item = self.file_list.currentItem()
+        if item is None:
+            return None
+        changed = item.data(_ROLE_CHANGED_FILE)
+        return changed if isinstance(changed, ChangedFile) else None
 
     def selected_paths(self) -> list[str]:
         paths: list[str] = []
@@ -421,19 +452,19 @@ class ChangesView(QWidget):
             self._diff_badge.setVisible(False)
 
         if preview.is_binary:
-            self.diff_viewer.setPlainText(
-                preview.content or "Binary file — text diff preview omitted."
-            )
-            return
+            rendered = preview.content or "Binary file — text diff preview omitted."
+        elif not preview.content.strip():
+            rendered = "(此檔案沒有可顯示的文字差異)"
+        else:
+            rendered = preview.content
+            if preview.is_truncated:
+                rendered += "\n\n# --- Diff output truncated at 256 KB ---"
 
-        if not preview.content.strip():
-            self.diff_viewer.setPlainText("(此檔案沒有可顯示的文字差異)")
+        if self.diff_viewer.toPlainText() == rendered:
             return
-
-        text = preview.content
-        if preview.is_truncated:
-            text += "\n\n# --- Diff output truncated at 256 KB ---"
-        self.diff_viewer.setPlainText(text)
+        scroll_v = self.diff_viewer.verticalScrollBar().value()
+        self.diff_viewer.setPlainText(rendered)
+        self.diff_viewer.verticalScrollBar().setValue(scroll_v)
 
     def clear_diff_preview(self) -> None:
         self._diff_path_label.setText("選擇左側檔案以檢視 Unified Diff")

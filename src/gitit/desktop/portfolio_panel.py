@@ -232,6 +232,7 @@ class PortfolioPanel(QFrame):
         self._projects: list[ProjectEntry] = []
         self._categories: list[CategoryDef] = []
         self._summaries: dict[str, RepoSummary] = {}
+        self._recent_keys: list[str] = []
         self._selected_key: str | None = None
         self._collapsed: set[str] = set()
         self._active_filter = "all"
@@ -359,9 +360,11 @@ class PortfolioPanel(QFrame):
         *,
         root_count: int,
         selected_key: str | None = None,
+        recent_keys: Sequence[str] = (),
     ) -> None:
         self._projects = list(projects)
         self._categories = list(categories)
+        self._recent_keys = list(recent_keys)
         if selected_key is not None:
             self._selected_key = selected_key
         self._footer_label.setText(f"{root_count} roots · {len(self._projects)} projects")
@@ -464,9 +467,17 @@ class PortfolioPanel(QFrame):
             if pinned:
                 self._add_group("PINNED", f"📌 PINNED ({len(pinned)})", pinned)
 
+            shown_recent: set[str] = set()
+            if self._active_filter == "all" and not self.search_input.text().strip():
+                by_key = {p.key: p for p in filtered if not p.pinned}
+                recent_entries = [by_key[k] for k in self._recent_keys if k in by_key][:5]
+                if recent_entries:
+                    self._add_group("RECENT", f"🕒 RECENT ({len(recent_entries)})", recent_entries)
+                    shown_recent = {p.key for p in recent_entries}
+
             by_cat: dict[str, list[ProjectEntry]] = {}
             for entry in filtered:
-                if entry.pinned:
+                if entry.pinned or entry.key in shown_recent:
                     continue
                 by_cat.setdefault(entry.category, []).append(entry)
 
@@ -559,7 +570,20 @@ class PortfolioPanel(QFrame):
         menu.addAction("隱藏此專案", lambda: self.hide_requested.emit(key))
         menu.addSeparator()
         menu.addAction("在 VS Code 開啟", lambda: self.quick_open_requested.emit(key, "editor"))
-        menu.addAction("開啟終端機", lambda: self.quick_open_requested.emit(key, "terminal"))
+        menu.addAction("開啟預設終端機", lambda: self.quick_open_requested.emit(key, "terminal"))
+        term_menu = menu.addMenu("開啟指定終端機…")
+        term_menu.addAction(
+            "Windows Terminal (wt)",
+            lambda: self.quick_open_requested.emit(key, "wt"),
+        )
+        term_menu.addAction(
+            "CMD (cmd.exe)",
+            lambda: self.quick_open_requested.emit(key, "cmd"),
+        )
+        term_menu.addAction(
+            "PowerShell (pwsh)",
+            lambda: self.quick_open_requested.emit(key, "pwsh"),
+        )
         menu.addAction("開啟資料夾", lambda: self.quick_open_requested.emit(key, "explorer"))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 

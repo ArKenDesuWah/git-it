@@ -355,11 +355,14 @@ QLabel#commitSubject {{
 QProgressBar#busyBar {{
     background-color: transparent;
     border: none;
-    max-height: 3px;
-    min-height: 3px;
+    max-height: 2px;
+    min-height: 2px;
 }}
 QProgressBar#busyBar::chunk {{
     background-color: {t.accent_primary};
+}}
+QProgressBar#busyBar[active="false"]::chunk {{
+    background-color: transparent;
 }}
 
 QPlainTextEdit#errorDetailViewer {{
@@ -446,7 +449,7 @@ QPlainTextEdit#diffViewer, QPlainTextEdit#statViewer {{
     padding: 6px;
 }}
 
-QPushButton {{
+QPushButton, QToolButton {{
     background-color: {t.bg_elevated};
     color: {t.text_primary};
     border: 1px solid {t.border_strong};
@@ -454,10 +457,17 @@ QPushButton {{
     padding: 6px 12px;
     font-weight: 500;
 }}
-QPushButton:hover {{
+QToolButton[popupMode="1"] {{
+    padding-right: 22px;
+}}
+QToolButton::menu-button {{
+    border-left: 1px solid {t.border_strong};
+    width: 18px;
+}}
+QPushButton:hover, QToolButton:hover {{
     background-color: {t.bg_hover};
 }}
-QPushButton:disabled {{
+QPushButton:disabled, QToolButton:disabled {{
     color: {t.text_muted};
     background-color: {t.bg_surface};
     border-color: {t.border_subtle};

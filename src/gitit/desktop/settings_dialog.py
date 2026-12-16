@@ -41,6 +41,7 @@ from gitit.theme import BUILTIN_THEMES, load_theme_pack
 from gitit.workspace import (
     AppearanceConfig,
     CategoryDef,
+    TerminalProfile,
     ToolsConfig,
     WorkspaceConfig,
     WorkspaceRoot,
@@ -224,12 +225,25 @@ class SettingsDialog(QDialog):
         layout.setSpacing(10)
 
         form = QFormLayout()
+        self._default_term_combo = QComboBox()
+        self._default_term_combo.addItem("Windows Terminal (wt)", TerminalProfile.WT)
+        self._default_term_combo.addItem("CMD (cmd.exe)", TerminalProfile.CMD)
+        self._default_term_combo.addItem("PowerShell (pwsh)", TerminalProfile.PWSH)
+        idx = self._default_term_combo.findData(self._base_config.tools.default_terminal)
+        if idx >= 0:
+            self._default_term_combo.setCurrentIndex(idx)
+
         self._editor_edit = QLineEdit(_format_cmd(self._base_config.tools.editor_command))
         self._terminal_edit = QLineEdit(_format_cmd(self._base_config.tools.terminal_command))
+        self._cmd_edit = QLineEdit(_format_cmd(self._base_config.tools.cmd_command))
+        self._pwsh_edit = QLineEdit(_format_cmd(self._base_config.tools.pwsh_command))
         self._fallback_edit = QLineEdit(_format_cmd(self._base_config.tools.terminal_fallback))
 
+        form.addRow("預設終端機 Profile：", self._default_term_combo)
         form.addRow("Editor 指令：", self._editor_edit)
-        form.addRow("Terminal 指令：", self._terminal_edit)
+        form.addRow("Windows Terminal (wt) 指令：", self._terminal_edit)
+        form.addRow("CMD 指令：", self._cmd_edit)
+        form.addRow("PowerShell (pwsh) 指令：", self._pwsh_edit)
         form.addRow("Terminal 備援指令：", self._fallback_edit)
         layout.addLayout(form)
 
@@ -409,6 +423,11 @@ class SettingsDialog(QDialog):
             manual_projects=tuple(self._manual_projects),
             project_overrides=self._overrides,
             tools=ToolsConfig(
+                default_terminal=(
+                    self._default_term_combo.currentData()
+                    if isinstance(self._default_term_combo.currentData(), TerminalProfile)
+                    else self._base_config.tools.default_terminal
+                ),
                 editor_command=_parse_cmd(
                     self._editor_edit.text(), self._base_config.tools.editor_command
                 ),
@@ -418,6 +437,11 @@ class SettingsDialog(QDialog):
                 terminal_fallback=_parse_cmd(
                     self._fallback_edit.text(), self._base_config.tools.terminal_fallback
                 ),
+                cmd_command=_parse_cmd(self._cmd_edit.text(), self._base_config.tools.cmd_command),
+                pwsh_command=_parse_cmd(
+                    self._pwsh_edit.text(), self._base_config.tools.pwsh_command
+                ),
+                pwsh_fallback=self._base_config.tools.pwsh_fallback,
             ),
             appearance=AppearanceConfig(
                 active_theme_id=str(self._theme_combo.currentData() or "workbench-dark"),
