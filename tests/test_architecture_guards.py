@@ -17,6 +17,7 @@ CORE_MODULES = (
     "uv_ops.py",
     "workspace.py",
     "theme.py",
+    "projects_cli.py",
     "workflows.py",
     "ui.py",
     "cli.py",

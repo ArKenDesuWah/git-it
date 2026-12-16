@@ -35,6 +35,18 @@ DEFAULT_PROJECT_MARKERS: tuple[str, ...] = (
 DEFAULT_EDITOR_COMMAND: tuple[str, ...] = ("code", "{path}")
 DEFAULT_TERMINAL_COMMAND: tuple[str, ...] = ("wt", "-d", "{path}")
 DEFAULT_TERMINAL_FALLBACK: tuple[str, ...] = ("pwsh", "-NoExit", "-WorkingDirectory", "{path}")
+DEFAULT_CMD_COMMAND: tuple[str, ...] = ("cmd.exe", "/k")
+DEFAULT_PWSH_COMMAND: tuple[str, ...] = DEFAULT_TERMINAL_FALLBACK
+DEFAULT_PWSH_FALLBACK: tuple[str, ...] = ("powershell.exe", "-NoExit")
+MAX_RECENT_PROJECTS = 20
+
+
+class TerminalProfile(StrEnum):
+    """Supported interactive shell profiles for Quick Open."""
+
+    WT = "wt"
+    CMD = "cmd"
+    PWSH = "pwsh"
 
 
 class RootScanMode(StrEnum):
@@ -80,9 +92,13 @@ class ProjectOverride:
 class ToolsConfig:
     """Configurable Quick Open command templates (always executed as list args)."""
 
+    default_terminal: TerminalProfile = TerminalProfile.WT
     editor_command: tuple[str, ...] = DEFAULT_EDITOR_COMMAND
     terminal_command: tuple[str, ...] = DEFAULT_TERMINAL_COMMAND
     terminal_fallback: tuple[str, ...] = DEFAULT_TERMINAL_FALLBACK
+    cmd_command: tuple[str, ...] = DEFAULT_CMD_COMMAND
+    pwsh_command: tuple[str, ...] = DEFAULT_PWSH_COMMAND
+    pwsh_fallback: tuple[str, ...] = DEFAULT_PWSH_FALLBACK
 
 
 @dataclass(frozen=True)
@@ -100,6 +116,7 @@ class UiState:
 
     last_selected_project: str | None = None
     collapsed_categories: tuple[str, ...] = ()
+    recent_projects: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -302,6 +319,53 @@ def _scan_root(root: WorkspaceRoot) -> tuple[list[tuple[Path, str]], list[str]]:
     return found, []
 
 
+def record_recent_project(
+    config: WorkspaceConfig,
+    project_path: Path | str,
+    *,
+    max_items: int = MAX_RECENT_PROJECTS,
+) -> WorkspaceConfig:
+    """Record a project at the top of the MRU list (deduplicated by normalized key)."""
+    raw_str = str(Path(project_path).expanduser())
+    target_key = normalize_project_key(project_path)
+    remaining = [
+        item
+        for item in config.ui_state.recent_projects
+        if normalize_project_key(item) != target_key
+    ]
+    updated = (raw_str, *remaining)[: max(1, max_items)]
+    return replace(config, ui_state=replace(config.ui_state, recent_projects=updated))
+
+
+def find_matching_projects(
+    projects: Sequence[ProjectEntry],
+    query: str,
+) -> list[ProjectEntry]:
+    """Match projects by exact path/name first, falling back to substring match."""
+    clean = query.strip()
+    if not clean:
+        return list(projects)
+
+    norm_query_path = normalize_project_key(clean)
+    lowered = clean.casefold()
+
+    exact = [
+        entry
+        for entry in projects
+        if entry.key == norm_query_path or entry.name.casefold() == lowered
+    ]
+    if exact:
+        return exact
+
+    return [
+        entry
+        for entry in projects
+        if lowered in entry.name.casefold()
+        or lowered in f"{entry.category}/{entry.name}".casefold()
+        or lowered in str(entry.path).casefold()
+    ]
+
+
 def list_effective_categories(
     config: WorkspaceConfig,
     projects: Sequence[ProjectEntry],
@@ -383,10 +447,15 @@ def discover_workspace(
             sorted(config.categories, key=lambda c: (c.order, c.label.casefold()))
         )
     }
+    recent_rank = {
+        normalize_project_key(raw): idx for idx, raw in enumerate(config.ui_state.recent_projects)
+    }
 
     entries.sort(
         key=lambda e: (
             0 if e.pinned else 1,
+            0 if e.key in recent_rank else 1,
+            recent_rank.get(e.key, 10_000),
             cat_rank.get(e.category, 10_000),
             e.category.casefold(),
             e.name.casefold(),
@@ -475,10 +544,19 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
             )
 
     raw_tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
+    raw_default_term = str(raw_tools.get("defaultTerminal") or TerminalProfile.WT.value).strip()
+    try:
+        default_term = TerminalProfile(raw_default_term.lower())
+    except ValueError:
+        default_term = TerminalProfile.WT
     tools = ToolsConfig(
+        default_terminal=default_term,
         editor_command=_str_tuple(raw_tools.get("editorCommand"), DEFAULT_EDITOR_COMMAND),
         terminal_command=_str_tuple(raw_tools.get("terminalCommand"), DEFAULT_TERMINAL_COMMAND),
         terminal_fallback=_str_tuple(raw_tools.get("terminalFallback"), DEFAULT_TERMINAL_FALLBACK),
+        cmd_command=_str_tuple(raw_tools.get("cmdCommand"), DEFAULT_CMD_COMMAND),
+        pwsh_command=_str_tuple(raw_tools.get("pwshCommand"), DEFAULT_PWSH_COMMAND),
+        pwsh_fallback=_str_tuple(raw_tools.get("pwshFallback"), DEFAULT_PWSH_FALLBACK),
     )
 
     raw_app = data.get("appearance") if isinstance(data.get("appearance"), dict) else {}
@@ -497,6 +575,7 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
     ui_state = UiState(
         last_selected_project=clean_last,
         collapsed_categories=_str_list_allow_empty(raw_ui.get("collapsedCategories"), ()),
+        recent_projects=_str_list_allow_empty(raw_ui.get("recentProjects"), ()),
     )
 
     return WorkspaceConfig(
@@ -539,9 +618,13 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
             for key, ov in sorted(config.project_overrides.items())
         },
         "tools": {
+            "defaultTerminal": config.tools.default_terminal.value,
             "editorCommand": list(config.tools.editor_command),
             "terminalCommand": list(config.tools.terminal_command),
             "terminalFallback": list(config.tools.terminal_fallback),
+            "cmdCommand": list(config.tools.cmd_command),
+            "pwshCommand": list(config.tools.pwsh_command),
+            "pwshFallback": list(config.tools.pwsh_fallback),
         },
         "appearance": {
             "activeThemeId": config.appearance.active_theme_id,
@@ -551,6 +634,7 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
         "uiState": {
             "lastSelectedProject": config.ui_state.last_selected_project,
             "collapsedCategories": list(config.ui_state.collapsed_categories),
+            "recentProjects": list(config.ui_state.recent_projects),
         },
     }
 

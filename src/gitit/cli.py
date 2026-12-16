@@ -11,6 +11,7 @@ from gitit import __version__
 from gitit.config import load_config
 from gitit.git_ops import GitClient, GitCommandError
 from gitit.github_api import GitHubClient
+from gitit.projects_cli import run_projects_workflow
 from gitit.ui import QuestionaryUI
 from gitit.workflows import (
     run_config_workflow,
@@ -116,6 +117,74 @@ def build_parser() -> argparse.ArgumentParser:
         help="執行無副作用桌面環境自檢並退出",
     )
 
+    open_parser = subparsers.add_parser(
+        "open",
+        help="快速搜尋並開啟專案資料夾、CMD / PowerShell / Windows Terminal 或切換 gitit 工作流",
+    )
+    open_parser.add_argument(
+        "query",
+        nargs="?",
+        default=None,
+        help="專案名稱關鍵字或資料夾路徑（選填；省略時進入互動選單）",
+    )
+    action_group = open_parser.add_mutually_exclusive_group()
+    action_group.add_argument(
+        "--folder",
+        action="store_const",
+        const="folder",
+        dest="open_action",
+        help="直接以檔案管理員開啟專案資料夾",
+    )
+    action_group.add_argument(
+        "--cmd",
+        action="store_const",
+        const="cmd",
+        dest="open_action",
+        help="直接在專案目錄開啟獨立 CMD (cmd.exe) 視窗",
+    )
+    action_group.add_argument(
+        "--pwsh",
+        action="store_const",
+        const="pwsh",
+        dest="open_action",
+        help="直接在專案目錄開啟 PowerShell (pwsh)",
+    )
+    action_group.add_argument(
+        "--wt",
+        action="store_const",
+        const="wt",
+        dest="open_action",
+        help="直接在專案目錄開啟 Windows Terminal (wt)",
+    )
+    action_group.add_argument(
+        "--terminal",
+        action="store_const",
+        const="terminal",
+        dest="open_action",
+        help="直接在專案目錄開啟預設終端機 Profile",
+    )
+    action_group.add_argument(
+        "--editor",
+        action="store_const",
+        const="editor",
+        dest="open_action",
+        help="直接以預設編輯器 (VS Code) 開啟專案",
+    )
+    action_group.add_argument(
+        "--app",
+        action="store_const",
+        const="app",
+        dest="open_action",
+        help="在 gitit-app 桌面視窗開啟該專案",
+    )
+    action_group.add_argument(
+        "--git",
+        action="store_const",
+        const="git",
+        dest="open_action",
+        help="直接以該專案目錄進入 gitit 互動工作流",
+    )
+
     return parser
 
 
@@ -144,6 +213,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     return 1
                 raise
+
+        if args.command == "open":
+            github = GitHubClient()
+            return run_projects_workflow(
+                ui,
+                query=args.query,
+                action=args.open_action,
+                enter_project_workflow=lambda target: run_smart_workflow(
+                    ui=ui,
+                    git=GitClient(cwd=target),
+                    github=github,
+                    config=load_config(cwd=target),
+                ),
+                back_label="👋 離開",
+            )
 
         if args.command == "config":
             return run_config_workflow(ui=ui, config=load_config(), init_only=bool(args.init))

@@ -7,11 +7,13 @@ from typing import Any
 
 from gitit.platform.launcher import (
     expand_command_template,
+    open_in_cmd,
     open_in_editor,
     open_in_explorer,
+    open_in_pwsh,
     open_in_terminal,
 )
-from gitit.workspace import ToolsConfig
+from gitit.workspace import TerminalProfile, ToolsConfig
 
 
 def test_expand_command_template_replaces_or_appends_path(tmp_path: Path) -> None:
@@ -64,3 +66,49 @@ def test_open_in_explorer_missing_dir_fails_safely(tmp_path: Path) -> None:
     res = open_in_explorer(missing)
     assert res.ok is False
     assert res.error is not None
+
+
+def test_open_in_cmd_does_not_append_path_arg_and_uses_cwd(tmp_path: Path) -> None:
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        calls.append((cmd, kwargs))
+        return object()
+
+    res = open_in_cmd(tmp_path, ToolsConfig(), popen=fake_popen, which=lambda _exe: None)
+    assert res.ok is True
+    assert calls[0][0] == ["cmd.exe", "/k"]
+    assert calls[0][1]["cwd"] == tmp_path
+
+
+def test_open_in_pwsh_falls_back_to_windows_powershell(tmp_path: Path) -> None:
+    launched: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **_kwargs: Any) -> object:
+        if cmd[0] == "pwsh":
+            raise FileNotFoundError("pwsh")
+        launched.append(cmd)
+        return object()
+
+    res = open_in_pwsh(tmp_path, ToolsConfig(), popen=fake_popen, which=lambda _exe: None)
+    assert res.ok is True
+    assert launched == [["powershell.exe", "-NoExit"]]
+
+
+def test_open_in_terminal_dispatches_explicit_and_default_profiles(tmp_path: Path) -> None:
+    launched: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **_kwargs: Any) -> object:
+        launched.append(cmd)
+        return object()
+
+    cfg = ToolsConfig(default_terminal=TerminalProfile.CMD)
+    assert open_in_terminal(tmp_path, cfg, popen=fake_popen, which=lambda _e: None).ok is True
+    assert (
+        open_in_terminal(
+            tmp_path, cfg, profile=TerminalProfile.WT, popen=fake_popen, which=lambda _e: None
+        ).ok
+        is True
+    )
+    assert launched[0] == ["cmd.exe", "/k"]
+    assert launched[1] == ["wt", "-d", str(tmp_path)]

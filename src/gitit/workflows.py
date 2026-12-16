@@ -36,6 +36,7 @@ from gitit.project_init import (
     validate_package_name,
     validate_project_name,
 )
+from gitit.projects_cli import run_projects_workflow
 from gitit.ui import Choice, Prompter, format_changed_file_label
 from gitit.uv_ops import UvClient, UvProjectInfo, inspect_uv_project
 
@@ -823,6 +824,7 @@ def run_non_repo_workflow(
             [
                 Choice("📥 複製現有的 GitHub 遠端專案 (Clone)", "clone"),
                 Choice("✨ 建立全新專案 (Python / Web / React / Git)", "create"),
+                Choice("🗂️ 專案切換與快速開啟 (Projects)", "projects"),
                 Choice("📋 查看已安裝的全域工具 (uv tool list)", "tool_list"),
                 Choice("⚙️ 設定與偏好管理 (Config)", "config"),
                 Choice("👋 離開", "exit"),
@@ -833,6 +835,20 @@ def run_non_repo_workflow(
             run_create_project_workflow(ui, git, scaffolder=scaffolder, prefs=prefs)
         elif action == "clone":
             _run_clone_workflow(ui, git, github, config)
+        elif action == "projects":
+            run_projects_workflow(
+                ui,
+                enter_project_workflow=lambda target: run_smart_workflow(
+                    ui=ui,
+                    git=GitClient(cwd=target),
+                    github=github,
+                    config=config,
+                    scaffolder=scaffolder,
+                    prefs=prefs,
+                    prefs_path=prefs_path,
+                ),
+                back_label="↩️ 返回主選單",
+            )
         elif action == "tool_list":
             active_uv = uv_client if uv_client is not None else UvClient(cwd=git.cwd)
             _display_uv_tool_list(ui, active_uv)
@@ -1195,6 +1211,7 @@ def run_smart_workflow(
             choices.append(Choice("📜 查看提交紀錄 (Log)", "log"))
         if uv_info.is_uv_project:
             choices.append(Choice("📦 Python / uv 環境與套件管理", "uv"))
+        choices.append(Choice("🗂️ 專案切換與快速開啟 (Projects)", "projects"))
         choices.append(Choice("⚙️ 設定與偏好管理 (Config)", "config"))
         choices.append(Choice("👋 離開", "exit"))
 
@@ -1224,5 +1241,19 @@ def run_smart_workflow(
         elif action == "uv":
             active_uv = uv_client if uv_client is not None else UvClient(cwd=git.cwd)
             run_uv_workflow(ui, active_uv, uv_info, back_label="↩️ 返回主選單")
+        elif action == "projects":
+            run_projects_workflow(
+                ui,
+                enter_project_workflow=lambda target: run_smart_workflow(
+                    ui=ui,
+                    git=GitClient(cwd=target),
+                    github=github,
+                    config=config,
+                    scaffolder=scaffolder,
+                    prefs=prefs,
+                    prefs_path=resolved_prefs_path,
+                ),
+                back_label="↩️ 返回主選單",
+            )
         elif action == "config":
             run_config_workflow(ui, config, init_only=False, prefs_path=resolved_prefs_path)

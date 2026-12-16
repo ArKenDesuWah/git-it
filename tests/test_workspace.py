@@ -10,14 +10,17 @@ from gitit.workspace import (
     CategoryDef,
     ProjectOverride,
     RootScanMode,
+    TerminalProfile,
     ToolsConfig,
     WorkspaceConfig,
     WorkspaceRoot,
     detect_stack_tags,
     discover_workspace,
+    find_matching_projects,
     list_effective_categories,
     load_workspace_config,
     normalize_project_key,
+    record_recent_project,
     save_workspace_config,
 )
 
@@ -191,3 +194,56 @@ def test_detect_stack_tags_handles_invalid_json_gracefully(tmp_path: Path) -> No
     (tmp_path / "package.json").write_text("{broken", encoding="utf-8")
     (tmp_path / "manifest.json").write_text(json.dumps({"not_mv": True}), encoding="utf-8")
     assert detect_stack_tags(tmp_path) == ("Node",)
+
+
+def test_recent_mru_ordering_and_find_matching_projects(tmp_path: Path) -> None:
+    root = tmp_path / "projects"
+    p_alpha = root / "cat-a" / "alpha"
+    p_beta = root / "cat-b" / "beta"
+    p_gitit = root / "cat-b" / "gitit"
+    p_gitit_demo = root / "cat-b" / "gitit-demo"
+    for p in (p_alpha, p_beta, p_gitit, p_gitit_demo):
+        _mk_git(p)
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(root), mode=RootScanMode.CATEGORIZED),),
+        project_overrides={normalize_project_key(p_beta): ProjectOverride(pinned=True)},
+    )
+    cfg = record_recent_project(cfg, p_gitit_demo)
+    cfg = record_recent_project(cfg, p_gitit)
+    cfg = record_recent_project(cfg, p_gitit_demo, max_items=2)  # deduplicate & promote
+
+    assert len(cfg.ui_state.recent_projects) == 2
+    res = discover_workspace(cfg)
+    # Pinned (beta) first -> Recent MRU (gitit-demo, gitit) -> remaining (alpha)
+    assert [p.name for p in res.projects] == ["beta", "gitit-demo", "gitit", "alpha"]
+
+    # Exact name match wins over substring (`gitit` matches only `gitit`, not `gitit-demo`)
+    exact = find_matching_projects(res.projects, "gitit")
+    assert [p.name for p in exact] == ["gitit"]
+
+    # Substring match returns both
+    partial = find_matching_projects(res.projects, "git")
+    assert {p.name for p in partial} == {"gitit", "gitit-demo"}
+
+
+def test_workspace_config_backward_compat_without_recent_or_default_terminal(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "workspace.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "roots": [{"id": "r1", "path": str(tmp_path), "mode": "flat"}],
+                "tools": {"editorCommand": ["code", "{path}"]},
+                "uiState": {"lastSelectedProject": None, "collapsedCategories": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    assert loaded.tools.default_terminal == TerminalProfile.WT
+    assert loaded.tools.cmd_command == ("cmd.exe", "/k")
+    assert loaded.ui_state.recent_projects == ()

@@ -7,9 +7,12 @@
 ## ✨ Core Features
 
 - **Native PySide6 Desktop Workbench (`gitit app` / `gitit-app`, optional extra `gitit[app]`)**:
-  - Multi-root **Portfolio Sidebar** with flexible folder scan modes (`categorized`, `flat`, `recursive`), custom user categories (create/rename/reorder), non-destructive Pin/Move/Hide overrides (`~/.config/gitit/workspace.json`), semantic status colors, and one-click Quick Open (**VS Code / Terminal / Explorer**).
+  - Multi-root **Portfolio Sidebar** with flexible folder scan modes (`categorized`, `flat`, `recursive`), custom user categories (create/rename/reorder), Pinned & Recent MRU sections, non-destructive Pin/Move/Hide overrides (`~/.config/gitit/workspace.json`), semantic status colors, and one-click Quick Open (**VS Code / WT / CMD / PowerShell / Explorer**).
   - Single-project **Git Workbench**: file-level staging sync, unified diff preview, right-click `.gitignore` helper for untracked files, 17-type Gitmoji Commit Composer with live validation, Safe Pull / Push / Publish, and filterable History + on-demand full diff.
   - Built-in **Workbench Dark / Light** themes compiled from semantic `ThemeTokens`, plus a single-instance `QLocalServer` IPC seam (`focus`, `open_project`, `apply_theme`) and `--self-test`.
+- **CLI Multi-Project Quick Open (`gitit open` & `gitit` Hub)**:
+  - Shares the exact same `~/.config/gitit/workspace.json` index as `gitit-app` (Pinned → Recent → Category).
+  - Fast zero-prompt launch for scripts or external orchestrators (e.g. `gitit open scribe --cmd`, `gitit open spotlight --folder`, `gitit open gitit --git`), or interactive selection with instant live Git summary on selection.
 - **Zero-Memorization Interactive CLI Hub (`gitit`)**:
   - Remember just **one command**: `gitit`.
   - **Inside a Git repository**: Automatically detects repo status and highlights the most relevant next action by default (Commit changes, Push unpushed commits, Publish to GitHub, or Browse Commit Log), while keeping **Log**, **Config**, and (for Python projects) **📦 Python / `uv` management** directly in the menu.

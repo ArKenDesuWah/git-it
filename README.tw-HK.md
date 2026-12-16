@@ -7,9 +7,12 @@
 ## ✨ 核心特色
 
 - **原生 PySide6 桌面工作台（`gitit app` / `gitit-app`，可選依賴 `gitit[app]`）**：
-  - **多根目錄 Portfolio 側邊欄**：支援 `categorized` / `flat` / `recursive` 自選掃描結構、自訂分類（新增／改名／排序）、不搬檔 Pin／改分類／隱藏覆寫（`~/.config/gitit/workspace.json`）、語意色彩狀態徽章，以及一鍵開啟 **VS Code / Terminal / Explorer**。
+  - **多根目錄 Portfolio 側邊欄**：支援 `categorized` / `flat` / `recursive` 自選掃描結構、自訂分類（新增／改名／排序）、Pinned 與 Recent 最近開啟區塊、不搬檔 Pin／改分類／隱藏覆寫（`~/.config/gitit/workspace.json`）、語意色彩狀態徽章，以及一鍵開啟 **VS Code / Windows Terminal / CMD / PowerShell / Explorer**。
   - **單專案 Git 工作台**：精準勾選暫存同步、Unified Diff 語法著色預覽、Untracked 檔案右鍵加入 `.gitignore`、17 種 Gitmoji Commit 即時驗證編寫器、Safe Pull / Push / Publish，以及可篩選的 History 與按需完整 Diff。
   - **內建深／淺雙主題與聯邦接縫**：由單一 `ThemeTokens` 編譯 QSS，內建 `QLocalServer` 單一實例與 `focus` / `open_project` / `apply_theme` JSON IPC 及 `--self-test`。
+- **CLI 多專案切換與快速開啟（`gitit open` 與 `gitit` 主選單）**：
+  - 與 `gitit-app` 共用同一份 `~/.config/gitit/workspace.json`（Pin → Recent → 分類排序）。
+  - 支援零互動快速直開（如 `gitit open scribe --cmd`、`gitit open spotlight --folder`、`gitit open gitit --git`），亦可互動選取專案後即時顯示該專案 Git 摘要並一鍵開啟資料夾、CMD/PowerShell/WT、VS Code 或直接進入該專案 `gitit` 工作流。
 - **單一指令全互動 CLI 總控台（免背指令）**：
   - 只需要記住一個指令：**`gitit`**。
   - **在 Git 倉庫內**：自動偵測目前狀態並將最相關動作設為預設第一項（暫存提交變更、推送未同步提交、一鍵 Publish 至 GitHub 或查看提交紀錄），同時常駐 **查看紀錄 (Log)**、**設定與偏好管理 (Config)**，並在 Python 專案內自動解鎖 **📦 Python / `uv` 環境與套件管理**。

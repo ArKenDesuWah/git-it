@@ -1,4 +1,4 @@
-"""Safe list-argument external tool launchers (VS Code, Terminal, Explorer)."""
+"""Safe list-argument external tool launchers (VS Code, WT/CMD/PowerShell, Explorer)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from gitit.workspace import ToolsConfig
+from gitit.workspace import TerminalProfile, ToolsConfig
 
 
 @dataclass(frozen=True)
@@ -22,7 +23,12 @@ class LaunchResult:
     error: str | None = None
 
 
-def expand_command_template(template: Sequence[str], target_dir: Path) -> list[str]:
+def expand_command_template(
+    template: Sequence[str],
+    target_dir: Path,
+    *,
+    append_path_if_missing: bool = True,
+) -> list[str]:
     """Expand `{path}` placeholders into a concrete list-argument command."""
     target_str = str(target_dir)
     expanded: list[str] = []
@@ -33,7 +39,7 @@ def expand_command_template(template: Sequence[str], target_dir: Path) -> list[s
             expanded.append(token.replace("{path}", target_str))
         else:
             expanded.append(token)
-    if expanded and not has_placeholder:
+    if expanded and append_path_if_missing and not has_placeholder:
         expanded.append(target_str)
     return expanded
 
@@ -51,23 +57,35 @@ def _resolve_executable(
     return list(cmd)
 
 
+def _new_console_kwargs(new_console: bool) -> dict[str, Any]:
+    if new_console and sys.platform == "win32" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
+        return {"creationflags": subprocess.CREATE_NEW_CONSOLE}
+    return {}
+
+
 def _spawn_command(
     template: Sequence[str],
     target_dir: Path,
     *,
+    append_path_if_missing: bool = True,
+    new_console: bool = False,
     popen: Callable[..., object] = subprocess.Popen,
     which: Callable[[str], str | None] = shutil.which,
 ) -> LaunchResult:
     if not target_dir.is_dir():
         return LaunchResult(ok=False, error=f"目標資料夾不存在：{target_dir}")
 
-    expanded = expand_command_template(template, target_dir)
+    expanded = expand_command_template(
+        template,
+        target_dir,
+        append_path_if_missing=append_path_if_missing,
+    )
     if not expanded:
         return LaunchResult(ok=False, error="尚未設定外部工具啟動指令。")
 
     cmd = _resolve_executable(expanded, which=which)
     try:
-        popen(cmd, cwd=target_dir)
+        popen(cmd, cwd=target_dir, **_new_console_kwargs(new_console))
     except FileNotFoundError:
         return LaunchResult(
             ok=False,
@@ -91,22 +109,112 @@ def open_in_editor(
     return _spawn_command(cfg.editor_command, target_dir, popen=popen, which=which)
 
 
-def open_in_terminal(
+def open_in_cmd(
     target_dir: Path,
     tools: ToolsConfig | None = None,
     *,
     popen: Callable[..., object] = subprocess.Popen,
     which: Callable[[str], str | None] = shutil.which,
 ) -> LaunchResult:
-    """Open `target_dir` in the configured terminal, falling back safely if missing."""
+    """Open a standalone Command Prompt (`cmd.exe /k`) window directly in `target_dir`."""
     cfg = tools or ToolsConfig()
-    primary = _spawn_command(cfg.terminal_command, target_dir, popen=popen, which=which)
-    if primary.ok or not cfg.terminal_fallback:
+    return _spawn_command(
+        cfg.cmd_command,
+        target_dir,
+        append_path_if_missing=False,
+        new_console=True,
+        popen=popen,
+        which=which,
+    )
+
+
+def open_in_pwsh(
+    target_dir: Path,
+    tools: ToolsConfig | None = None,
+    *,
+    popen: Callable[..., object] = subprocess.Popen,
+    which: Callable[[str], str | None] = shutil.which,
+) -> LaunchResult:
+    """Open PowerShell (`pwsh`) in `target_dir`, falling back to Windows `powershell.exe`."""
+    cfg = tools or ToolsConfig()
+    primary = _spawn_command(
+        cfg.pwsh_command,
+        target_dir,
+        append_path_if_missing=False,
+        new_console=True,
+        popen=popen,
+        which=which,
+    )
+    if primary.ok or not cfg.pwsh_fallback:
         return primary
-    fallback = _spawn_command(cfg.terminal_fallback, target_dir, popen=popen, which=which)
-    if fallback.ok:
-        return fallback
-    return primary
+    fallback = _spawn_command(
+        cfg.pwsh_fallback,
+        target_dir,
+        append_path_if_missing=False,
+        new_console=True,
+        popen=popen,
+        which=which,
+    )
+    return fallback if fallback.ok else primary
+
+
+def open_in_wt(
+    target_dir: Path,
+    tools: ToolsConfig | None = None,
+    *,
+    popen: Callable[..., object] = subprocess.Popen,
+    which: Callable[[str], str | None] = shutil.which,
+) -> LaunchResult:
+    """Open Windows Terminal (`wt`) in `target_dir`, falling back safely to PowerShell."""
+    cfg = tools or ToolsConfig()
+    primary = _spawn_command(
+        cfg.terminal_command,
+        target_dir,
+        append_path_if_missing=True,
+        popen=popen,
+        which=which,
+    )
+    if primary.ok:
+        return primary
+    if cfg.terminal_fallback:
+        fallback = _spawn_command(
+            cfg.terminal_fallback,
+            target_dir,
+            append_path_if_missing=False,
+            new_console=True,
+            popen=popen,
+            which=which,
+        )
+        if fallback.ok:
+            return fallback
+    return open_in_pwsh(target_dir, cfg, popen=popen, which=which)
+
+
+def open_in_terminal(
+    target_dir: Path,
+    tools: ToolsConfig | None = None,
+    *,
+    profile: TerminalProfile | str | None = None,
+    popen: Callable[..., object] = subprocess.Popen,
+    which: Callable[[str], str | None] = shutil.which,
+) -> LaunchResult:
+    """Open `target_dir` using the requested terminal profile (or configured default)."""
+    cfg = tools or ToolsConfig()
+    raw_profile = profile if profile is not None else cfg.default_terminal
+    try:
+        resolved = (
+            raw_profile
+            if isinstance(raw_profile, TerminalProfile)
+            else TerminalProfile(str(raw_profile).strip().lower())
+        )
+    except ValueError:
+        resolved = cfg.default_terminal
+
+    if resolved == TerminalProfile.CMD:
+        return open_in_cmd(target_dir, cfg, popen=popen, which=which)
+    if resolved == TerminalProfile.PWSH:
+        return open_in_pwsh(target_dir, cfg, popen=popen, which=which)
+    return open_in_wt(target_dir, cfg, popen=popen, which=which)
 
 
 def open_in_explorer(
