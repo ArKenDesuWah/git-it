@@ -137,6 +137,7 @@ def run_push_workflow(
     git: GitClient,
     *,
     unpushed_commits: list[str] | None = None,
+    confirm_before_push: bool = True,
 ) -> int:
     """Prompt to push local commits, handling missing upstream and non-fast-forward rejection."""
     if unpushed_commits:
@@ -155,17 +156,18 @@ def run_push_workflow(
             f"推送時將自動執行 `git push -u origin {branch}`。"
         )
 
-    push_action = ui.select(
-        "是否立刻推送到遠端倉庫 (git push)？",
-        [
-            Choice("🚀 立刻推送至遠端倉庫", "push"),
-            Choice("👋 先保留在本地", "keep"),
-        ],
-        default="push",
-    )
-    if push_action != "push":
-        ui.info("👋 已保留在本地倉庫，稍後可再執行 `gitit` 或 `git push` 同步。")
-        return 0
+    if confirm_before_push:
+        push_action = ui.select(
+            "是否立刻推送到遠端倉庫 (git push)？",
+            [
+                Choice("🚀 立刻推送至遠端倉庫", "push"),
+                Choice("👋 先保留在本地", "keep"),
+            ],
+            default="push",
+        )
+        if push_action != "push":
+            ui.info("👋 已保留在本地倉庫，稍後可再執行 `gitit` 或 `git push` 同步。")
+            return 0
 
     ui.info("📡 正在推送至遠端倉庫...")
     result = git.push(branch=branch, set_upstream=needs_upstream)
@@ -378,6 +380,8 @@ def run_non_repo_workflow(
         [
             Choice("📥 複製現有的 GitHub 遠端專案 (Clone)", "clone"),
             Choice("✨ 建立全新的 uv Python 專案 (Create New)", "create"),
+            Choice("⚙️ 設定與 Token 管理 (Config)", "config"),
+            Choice("👋 離開", "exit"),
         ],
         default="clone",
     )
@@ -385,7 +389,9 @@ def run_non_repo_workflow(
         return _run_create_project_workflow(ui, git)
     if action == "clone":
         return _run_clone_workflow(ui, git, github, config)
-    ui.info("👋 已取消操作。")
+    if action == "config":
+        return run_config_workflow(ui, config, init_only=False)
+    ui.info("👋 已離開。")
     return 0
 
 
@@ -449,6 +455,65 @@ def _print_commit_detail(ui: Prompter, detail: CommitDetail) -> None:
     ui.info(f"{divider}\n")
 
 
+def _format_active_filter_summary(
+    *,
+    all_branches: bool,
+    commit_type: str | None,
+    search: str | None,
+) -> str:
+    parts: list[str] = []
+    if commit_type:
+        parts.append(f"類型={commit_type}")
+    if search:
+        parts.append(f'關鍵字="{search}"')
+    if all_branches:
+        parts.append("所有分支")
+    return "、".join(parts)
+
+
+def _prompt_log_filters(
+    ui: Prompter,
+    *,
+    all_branches: bool,
+    commit_type: str | None,
+    search: str | None,
+) -> tuple[bool, str | None, str | None]:
+    action = ui.select(
+        "設定歷史紀錄篩選條件",
+        [
+            Choice(f"🏷️ 依 Commit 類型篩選（目前：{commit_type or '全部'}）", "type"),
+            Choice(f"🔎 依關鍵字搜尋（目前：{search or '無'}）", "search"),
+            Choice(
+                f"🌿 分支範圍切換（目前：{'所有分支' if all_branches else '僅目前分支'}）",
+                "all",
+            ),
+            Choice("🔄 清除全部篩選條件", "clear"),
+            Choice("↩️ 返回 Commit 清單", "back"),
+        ],
+        default="type",
+    )
+    if action == "type":
+        type_choices = [Choice("🌐 全部類型（不篩選）", "")]
+        type_choices.extend(Choice(label=item.label, value=item.code) for item in COMMIT_TYPES)
+        picked = ui.select("請選擇要篩選的 Commit 類型", type_choices, default=commit_type or "")
+        if picked is not None:
+            commit_type = picked or None
+    elif action == "search":
+        raw_keyword = ui.text(
+            "請輸入要搜尋的關鍵字（留空可清除）",
+            default=search or "",
+        )
+        if raw_keyword is not None:
+            search = raw_keyword.strip() or None
+    elif action == "all":
+        all_branches = not all_branches
+    elif action == "clear":
+        all_branches = False
+        commit_type = None
+        search = None
+    return all_branches, commit_type, search
+
+
 def run_log_workflow(
     ui: Prompter,
     git: GitClient,
@@ -468,29 +533,66 @@ def run_log_workflow(
         ui.info("ℹ️ 目前倉庫尚未有任何 Commit 紀錄。")
         return 0
 
-    entries = git.get_commit_log(
-        limit=limit,
-        all_branches=all_branches,
-        commit_type=commit_type,
-        search=search,
-    )
-    if not entries:
-        ui.info("ℹ️ 找不到符合條件的 Commit 紀錄。")
-        return 0
-
     if plain:
+        entries = git.get_commit_log(
+            limit=limit,
+            all_branches=all_branches,
+            commit_type=commit_type,
+            search=search,
+        )
+        if not entries:
+            ui.info("ℹ️ 找不到符合條件的 Commit 紀錄。")
+            return 0
         for entry in entries:
             ui.info(format_log_line(entry))
         return 0
 
-    ui.info(f"🐙 [gitit] Commit 歷史紀錄（顯示 {len(entries)} 筆）")
-    choices = [Choice(label=format_log_line(entry), value=entry.full_hash) for entry in entries]
-    choices.append(Choice(label="👋 離開", value="__exit__"))
+    active_all = all_branches
+    active_type = commit_type
+    active_search = search
 
     while True:
-        selected = ui.select("請選擇要檢視的 Commit", choices)
+        entries = git.get_commit_log(
+            limit=limit,
+            all_branches=active_all,
+            commit_type=active_type,
+            search=active_search,
+        )
+        filter_summary = _format_active_filter_summary(
+            all_branches=active_all,
+            commit_type=active_type,
+            search=active_search,
+        )
+        if filter_summary:
+            ui.info(f"🐙 [gitit] Commit 歷史紀錄（顯示 {len(entries)} 筆｜篩選：{filter_summary}）")
+        else:
+            ui.info(f"🐙 [gitit] Commit 歷史紀錄（顯示 {len(entries)} 筆）")
+
+        if not entries:
+            ui.info("ℹ️ 找不到符合目前篩選條件的 Commit 紀錄。")
+
+        filter_label = (
+            f"🔍 篩選／搜尋紀錄（{filter_summary}）" if filter_summary else "🔍 篩選／搜尋紀錄"
+        )
+        choices = [Choice(label=filter_label, value="__filter__")]
+        choices.extend(
+            Choice(label=format_log_line(entry), value=entry.full_hash) for entry in entries
+        )
+        choices.append(Choice(label="👋 離開", value="__exit__"))
+
+        default_choice = entries[0].full_hash if entries else "__filter__"
+        selected = ui.select("請選擇要檢視的 Commit", choices, default=default_choice)
         if selected in (None, "__exit__"):
             return 0
+
+        if selected == "__filter__":
+            active_all, active_type, active_search = _prompt_log_filters(
+                ui,
+                all_branches=active_all,
+                commit_type=active_type,
+                search=active_search,
+            )
+            continue
 
         detail = git.get_commit_detail(selected)
         _print_commit_detail(ui, detail)
@@ -525,40 +627,15 @@ def run_log_workflow(
             return 0
 
 
-def run_smart_workflow(
+def _run_commit_and_sync_workflow(
     ui: Prompter,
     git: GitClient,
     github: GitHubService,
     config: ConfigSnapshot,
+    *,
+    changed_files: list[ChangedFile],
+    is_first_commit: bool,
 ) -> int:
-    """Default no-argument `gitit` smart navigation workflow."""
-    ui.info("🐙 [gitit] 互動式 Git 提交輔助工具")
-    _notify_legacy_env_if_needed(ui, config)
-
-    if not git.is_repository():
-        return run_non_repo_workflow(ui, git, github, config)
-
-    is_first_commit = not git.has_commits()
-    changed_files = git.get_changed_files()
-
-    if not changed_files:
-        if is_first_commit:
-            ui.info(
-                "ℹ️ 目前是尚未有任何 Commit 的全新倉庫，且工作區沒有變更。"
-                "請先新增檔案後再執行 `gitit` 完成首次提交。"
-            )
-            return 0
-
-        if not git.has_remote("origin"):
-            return run_publish_workflow(ui, git, github, config)
-
-        unpushed = git.get_unpushed_commits()
-        if unpushed:
-            return run_push_workflow(ui, git, unpushed_commits=unpushed)
-
-        ui.success("✅ 工作區乾淨，且所有進度皆已與遠端同步。")
-        return 0
-
     if not stage_files_workflow(ui, git, changed_files):
         return 0
 
@@ -573,4 +650,80 @@ def run_smart_workflow(
     if not git.has_remote("origin"):
         return run_publish_workflow(ui, git, github, config)
 
-    return run_push_workflow(ui, git)
+    return run_push_workflow(ui, git, confirm_before_push=True)
+
+
+def run_smart_workflow(
+    ui: Prompter,
+    git: GitClient,
+    github: GitHubService,
+    config: ConfigSnapshot,
+) -> int:
+    """Default no-argument `gitit` interactive hub with context-aware defaults."""
+    ui.info("🐙 [gitit] 互動式 Git 提交輔助工具")
+    _notify_legacy_env_if_needed(ui, config)
+
+    if not git.is_repository():
+        return run_non_repo_workflow(ui, git, github, config)
+
+    is_first_commit = not git.has_commits()
+    changed_files = git.get_changed_files()
+    has_origin = git.has_remote("origin")
+    unpushed = git.get_unpushed_commits() if (not is_first_commit and has_origin) else []
+    branch = git.get_current_branch() or "HEAD"
+
+    if is_first_commit and not changed_files:
+        ui.info(
+            "ℹ️ 目前是尚未有任何 Commit 的全新倉庫，且工作區沒有變更。"
+            "請先新增檔案後再執行 `gitit` 完成首次提交。"
+        )
+    elif not changed_files and not is_first_commit and has_origin and not unpushed:
+        ui.success(f"✅ 分支 '{branch}' 工作區乾淨，且所有進度皆已與遠端同步。")
+    else:
+        status_parts = [f"分支：{branch}"]
+        if changed_files:
+            status_parts.append(f"異動：{len(changed_files)} 個檔案")
+        else:
+            status_parts.append("工作區乾淨")
+        if unpushed:
+            status_parts.append(f"未推送：{len(unpushed)} 筆")
+        elif not is_first_commit and not has_origin:
+            status_parts.append("尚未綁定 origin")
+        ui.info(f"📍 {'｜'.join(status_parts)}")
+
+    choices: list[Choice] = []
+    if changed_files:
+        choices.append(Choice(f"📝 暫存並提交變更（共 {len(changed_files)} 個異動檔案）", "commit"))
+    if not is_first_commit and not has_origin:
+        choices.append(Choice("☁️ 一鍵發布至 GitHub (Publish)", "publish"))
+    if unpushed:
+        choices.append(Choice(f"🚀 推送未同步提交（共 {len(unpushed)} 筆）", "push"))
+    if not is_first_commit:
+        choices.append(Choice("📜 查看提交紀錄 (Log)", "log"))
+    choices.append(Choice("⚙️ 設定與 Token 管理 (Config)", "config"))
+    choices.append(Choice("👋 離開", "exit"))
+
+    action = ui.select("請選擇要執行的操作", choices, default=choices[0].value)
+    if action == "commit":
+        return _run_commit_and_sync_workflow(
+            ui,
+            git,
+            github,
+            config,
+            changed_files=changed_files,
+            is_first_commit=is_first_commit,
+        )
+    if action == "publish":
+        return run_publish_workflow(ui, git, github, config)
+    if action == "push":
+        return run_push_workflow(
+            ui,
+            git,
+            unpushed_commits=unpushed,
+            confirm_before_push=False,
+        )
+    if action == "log":
+        return run_log_workflow(ui, git, plain=False)
+    if action == "config":
+        return run_config_workflow(ui, config, init_only=False)
+    return 0
