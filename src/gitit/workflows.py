@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+from pathlib import Path
 from typing import Protocol
 
 from gitit.commit_rules import (
@@ -12,12 +12,32 @@ from gitit.commit_rules import (
     validate_description,
     validate_scope,
 )
-from gitit.config import ConfigSnapshot, write_env_template
+from gitit.config import (
+    ConfigSnapshot,
+    InitPreferences,
+    get_global_prefs_path,
+    load_init_preferences,
+    write_env_template,
+    write_prefs_template,
+)
 from gitit.git_ops import ChangedFile, CommitDetail, CommitEntry, GitClient, GitCommandError
 from gitit.github_api import CreateRepoResult, FetchReposResult
+from gitit.project_init import (
+    GIT_EXTRA_DIR_OPTIONS,
+    PYTHON_EXTRA_DIR_OPTIONS,
+    WEB_EXTRA_DIR_OPTIONS,
+    GitInitOptions,
+    ProjectScaffolder,
+    PythonInitOptions,
+    ReactInitOptions,
+    ScaffoldResult,
+    WebInitOptions,
+    derive_package_name,
+    validate_package_name,
+    validate_project_name,
+)
 from gitit.ui import Choice, Prompter, format_changed_file_label
-
-_INVALID_PROJECT_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+from gitit.uv_ops import UvClient, UvProjectInfo, inspect_uv_project
 
 
 class GitHubService(Protocol):
@@ -41,15 +61,6 @@ def _mask_secret(value: str | None) -> str:
     if len(value) <= 4:
         return "****"
     return f"{value[:4]}****"
-
-
-def _validate_project_name(raw: str) -> str | None:
-    name = raw.strip()
-    if not name:
-        return "請輸入專案名稱。"
-    if name in (".", "..") or _INVALID_PROJECT_NAME.search(name):
-        return "專案名稱不可包含路徑分隔符號或非法字元。"
-    return None
 
 
 def _notify_legacy_env_if_needed(ui: Prompter, config: ConfigSnapshot) -> None:
@@ -258,10 +269,59 @@ def run_publish_workflow(
     return 0
 
 
-def _run_create_project_workflow(ui: Prompter, git: GitClient) -> int:
+def _report_scaffold_done(ui: Prompter, project_name: str, result: ScaffoldResult) -> None:
+    ui.success(f"🎉 專案 '{project_name}' 建立完成！")
+    if result.initial_commit_created:
+        ui.success("📝 已建立本地初始 Commit：🎉 init(project): initialize project baseline")
+    elif result.initial_commit_warning:
+        ui.warning(f"⚠️ 專案已建立，但未自動建立初始 Commit：{result.initial_commit_warning}")
+    ui.info(f"💡 下一步：\n   cd {project_name}\n   gitit")
+
+
+def _prompt_extra_dirs(
+    ui: Prompter,
+    options: tuple[tuple[str, str], ...],
+    defaults: tuple[str, ...],
+) -> tuple[str, ...] | None:
+    default_set = set(defaults)
+    choices = [
+        Choice(label=label, value=key, checked=(key in default_set)) for key, label in options
+    ]
+    selected = ui.checkbox("請勾選要一併建立的額外資料夾（可全不選直接 Enter）", choices)
+    if selected is None:
+        return None
+    return tuple(str(item) for item in selected)
+
+
+def run_create_project_workflow(
+    ui: Prompter,
+    git: GitClient,
+    *,
+    scaffolder: ProjectScaffolder | None = None,
+    prefs: InitPreferences | None = None,
+) -> int:
+    """Interactive multi-type project bootstrapper aligned with user init preferences."""
+    active_scaffolder = scaffolder if scaffolder is not None else ProjectScaffolder()
+    active_prefs = prefs if prefs is not None else load_init_preferences()[0]
+
+    project_type = ui.select(
+        "請選擇要建立的專案類型",
+        [
+            Choice("🐍 Python（uv）專案", "python"),
+            Choice("🌐 靜態網頁（Zero-build HTML/CSS/JS）", "web"),
+            Choice("⚛️ React + Vite 專案", "react"),
+            Choice("📁 通用空白 Git 專案", "git"),
+            Choice("👋 取消", "cancel"),
+        ],
+        default="python",
+    )
+    if project_type in (None, "cancel"):
+        ui.info("👋 已取消建立專案。")
+        return 0
+
     raw_name = ui.text(
         "請輸入新專案名稱（例如 my-awesome-app）",
-        validate=_validate_project_name,
+        validate=validate_project_name,
     )
     if raw_name is None:
         ui.info("👋 已取消建立專案。")
@@ -273,34 +333,404 @@ def _run_create_project_workflow(ui: Prompter, git: GitClient) -> int:
         ui.warning(f"⚠️ 目前路徑下已存在 '{project_name}'，為避免覆蓋已中止操作。")
         return 1
 
-    ui.info(f"🚀 正在透過 uv 建立新專案 '{project_name}'...")
+    if project_type == "python":
+        return _create_python_project(ui, active_scaffolder, target_dir, project_name, active_prefs)
+    if project_type == "web":
+        return _create_web_project(ui, active_scaffolder, target_dir, project_name, active_prefs)
+    if project_type == "react":
+        return _create_react_project(ui, active_scaffolder, target_dir, project_name, active_prefs)
+    return _create_git_project(ui, active_scaffolder, target_dir, project_name, active_prefs)
+
+
+def _create_python_project(
+    ui: Prompter,
+    scaffolder: ProjectScaffolder,
+    target_dir: Path,
+    project_name: str,
+    prefs: InitPreferences,
+) -> int:
+    version_choices = [
+        Choice("Python 3.13（預設最新）", "3.13"),
+        Choice("Python 3.12", "3.12"),
+        Choice("Python 3.11", "3.11"),
+        Choice("自行輸入其他版本", "__custom__"),
+    ]
+    default_ver = (
+        prefs.python_version if prefs.python_version in ("3.13", "3.12", "3.11") else "3.13"
+    )
+    selected_ver = ui.select("請選擇目標 Python 版本", version_choices, default=default_ver)
+    if selected_ver is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+    if selected_ver == "__custom__":
+        custom_ver = ui.text(
+            "請輸入 Python 版本（例如 3.10）",
+            default=prefs.python_version,
+            validate=lambda v: None if v.strip() else "請輸入有效的 Python 版本號。",
+        )
+        if custom_ver is None:
+            ui.info("👋 已取消建立專案。")
+            return 0
+        python_version = custom_ver.strip()
+    else:
+        python_version = str(selected_ver)
+
+    layout = ui.select(
+        "請選擇專案目錄結構",
+        [
+            Choice("📦 src/<package>/ 套件結構（推薦，不建立根目錄 main.py）", "src"),
+            Choice("📄 平坦腳本結構（保留根目錄 main.py）", "flat"),
+        ],
+        default=prefs.python_layout,
+    )
+    if layout is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    package_name = derive_package_name(project_name)
+    cli_command: str | None = None
+    if layout == "src":
+        raw_pkg = ui.text(
+            "請確認 Python 套件目錄名稱（src/<package>/）",
+            default=package_name,
+            validate=validate_package_name,
+        )
+        if raw_pkg is None:
+            ui.info("👋 已取消建立專案。")
+            return 0
+        package_name = raw_pkg.strip()
+
+        wants_cli = ui.confirm("是否需要設定 CLI 指令入口（[project.scripts]）？", default=False)
+        if wants_cli is None:
+            ui.info("👋 已取消建立專案。")
+            return 0
+        if wants_cli:
+            raw_cmd = ui.text(
+                "請輸入 CLI 指令名稱",
+                default=project_name,
+                validate=lambda v: (
+                    None if v.strip() and " " not in v.strip() else "請輸入不含空白的指令名稱。"
+                ),
+            )
+            if raw_cmd is None:
+                ui.info("👋 已取消建立專案。")
+                return 0
+            cli_command = raw_cmd.strip()
+
+    extra_dirs = _prompt_extra_dirs(ui, PYTHON_EXTRA_DIR_OPTIONS, prefs.python_extra_dirs)
+    if extra_dirs is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    create_venv = ui.confirm("是否順便建立虛擬環境 (.venv)？", default=prefs.python_create_venv)
+    if create_venv is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    initial_commit = ui.confirm(
+        "是否建立第一筆本地初始化 Commit（不自動 push）？",
+        default=prefs.python_initial_commit,
+    )
+    if initial_commit is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    ui.info(f"🚀 正在透過 uv 建立 Python 專案 '{project_name}'（Python {python_version}）...")
+    options = PythonInitOptions(
+        project_name=project_name,
+        package_name=package_name,
+        python_version=python_version,
+        layout=str(layout),
+        cli_command=cli_command,
+        extra_dirs=extra_dirs,
+        create_readme=prefs.python_create_readme,
+        create_venv=create_venv,
+        initial_commit=initial_commit,
+    )
     try:
-        git.init_uv_project(target_dir, create_venv=False)
-        ui.success("✅ 已使用 uv 初始化專案與 Git 倉庫。")
-
-        create_venv = ui.confirm("是否順便建立虛擬環境 (.venv)？", default=True)
-        if create_venv:
-            ui.info("📦 正在建立虛擬環境 (uv venv)...")
-            git.create_uv_venv(target_dir)
-            ui.success("✅ 虛擬環境 .venv 建立完成！")
-
-        ui.success(f"🎉 專案 '{project_name}' 建立完成！")
-        ui.info(f"💡 下一步：\n   cd {project_name}\n   gitit")
+        result = scaffolder.scaffold_python(target_dir, options)
+        _report_scaffold_done(ui, project_name, result)
         return 0
     except (FileNotFoundError, GitCommandError) as exc:
         ui.warning(f"⚠️ 無法使用 uv 初始化專案（{exc}）。")
         fallback = ui.confirm(
-            "是否改用標準 `git init` 建立一個乾淨的 Git 專案資料夾？",
+            "是否降級改用標準 `git init` 建立空白 Git 專案？",
             default=True,
         )
         if not fallback:
             ui.info("👋 已取消建立專案。")
             return 0
-
-        git.init_repository(target_dir)
-        ui.success(f"🎉 已建立標準 Git 專案 '{project_name}'！")
-        ui.info(f"💡 下一步：\n   cd {project_name}")
+        result = scaffolder.scaffold_git(
+            target_dir,
+            GitInitOptions(
+                project_name=project_name,
+                extra_dirs=extra_dirs,
+                create_readme=prefs.python_create_readme,
+                initial_commit=initial_commit,
+            ),
+        )
+        _report_scaffold_done(ui, project_name, result)
         return 0
+
+
+def _create_web_project(
+    ui: Prompter,
+    scaffolder: ProjectScaffolder,
+    target_dir: Path,
+    project_name: str,
+    prefs: InitPreferences,
+) -> int:
+    extra_dirs = _prompt_extra_dirs(ui, WEB_EXTRA_DIR_OPTIONS, prefs.web_extra_dirs)
+    if extra_dirs is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    initial_commit = ui.confirm(
+        "是否建立第一筆本地初始化 Commit（不自動 push）？",
+        default=prefs.web_initial_commit,
+    )
+    if initial_commit is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    ui.info(f"🌐 正在建立 Zero-build 靜態網頁專案 '{project_name}'...")
+    result = scaffolder.scaffold_web(
+        target_dir,
+        WebInitOptions(
+            project_name=project_name,
+            extra_dirs=extra_dirs,
+            create_readme=prefs.web_create_readme,
+            initial_commit=initial_commit,
+        ),
+    )
+    _report_scaffold_done(ui, project_name, result)
+    return 0
+
+
+def _create_react_project(
+    ui: Prompter,
+    scaffolder: ProjectScaffolder,
+    target_dir: Path,
+    project_name: str,
+    prefs: InitPreferences,
+) -> int:
+    use_ts = ui.select(
+        "請選擇 React + Vite 語言範本",
+        [
+            Choice("JavaScript / JSX（預設）", False),
+            Choice("TypeScript / TSX", True),
+        ],
+        default=prefs.react_typescript,
+    )
+    if use_ts is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    initial_commit = ui.confirm(
+        "是否建立第一筆本地初始化 Commit（不自動 push）？",
+        default=prefs.react_initial_commit,
+    )
+    if initial_commit is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    ui.info(f"⚛️ 正在透過 Vite 建立 React 專案 '{project_name}'...")
+    try:
+        result = scaffolder.scaffold_react(
+            target_dir,
+            ReactInitOptions(
+                project_name=project_name,
+                typescript=bool(use_ts),
+                initial_commit=initial_commit,
+            ),
+        )
+        _report_scaffold_done(ui, project_name, result)
+        return 0
+    except (FileNotFoundError, GitCommandError) as exc:
+        ui.error(f"❌ 建立 React + Vite 專案失敗（請確認已安裝 Node.js / npm）：{exc}")
+        return 1
+
+
+def _create_git_project(
+    ui: Prompter,
+    scaffolder: ProjectScaffolder,
+    target_dir: Path,
+    project_name: str,
+    prefs: InitPreferences,
+) -> int:
+    extra_dirs = _prompt_extra_dirs(ui, GIT_EXTRA_DIR_OPTIONS, prefs.git_extra_dirs)
+    if extra_dirs is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    initial_commit = ui.confirm(
+        "是否建立第一筆本地初始化 Commit（不自動 push）？",
+        default=prefs.git_initial_commit,
+    )
+    if initial_commit is None:
+        ui.info("👋 已取消建立專案。")
+        return 0
+
+    ui.info(f"📁 正在建立通用 Git 專案 '{project_name}'...")
+    result = scaffolder.scaffold_git(
+        target_dir,
+        GitInitOptions(
+            project_name=project_name,
+            extra_dirs=extra_dirs,
+            create_readme=prefs.git_create_readme,
+            initial_commit=initial_commit,
+        ),
+    )
+    _report_scaffold_done(ui, project_name, result)
+    return 0
+
+
+def run_uv_workflow(
+    ui: Prompter,
+    uv_client: UvClient,
+    project_info: UvProjectInfo,
+) -> int:
+    """Interactive Python/uv environment and dependency management with safety confirmations."""
+    if not project_info.is_uv_project:
+        ui.warning("⚠️ 目前目錄找不到有效的 pyproject.toml，無法使用 Python / uv 管理功能。")
+        return 1
+
+    name = project_info.project_name or uv_client.cwd.name
+    venv_status = "已建立" if project_info.has_venv else "尚未建立"
+    ui.info(f"📦 [gitit] Python / uv 管理 — 專案：{name}｜.venv：{venv_status}")
+
+    choices = [
+        Choice("➕ 新增套件依賴 (uv add)", "add"),
+        Choice("➖ 移除套件依賴 (uv remove)", "remove"),
+        Choice("🔄 同步環境與鎖檔 (uv sync --dev)", "sync"),
+        Choice("🐍 建立／重建虛擬環境 (uv venv)", "venv"),
+    ]
+    if project_info.has_scripts:
+        choices.append(
+            Choice("🛠️ 本機全域可編輯安裝 (uv tool install --editable . --force)", "tool_install")
+        )
+    choices.append(Choice("👋 離開", "exit"))
+
+    action = ui.select("請選擇 uv 操作", choices, default="sync")
+    if action in (None, "exit"):
+        return 0
+
+    if action == "add":
+        raw_pkgs = ui.text(
+            "請輸入要安裝的套件名稱（多個套件請用空白分隔）",
+            validate=lambda v: None if v.strip() else "請輸入至少一個套件名稱。",
+        )
+        if raw_pkgs is None:
+            ui.info("👋 已取消操作。")
+            return 0
+        packages = raw_pkgs.strip().split()
+        group = ui.select(
+            "要加入到哪個依賴群組？",
+            [
+                Choice("📦 一般執行依賴 (dependencies)", False),
+                Choice("🧪 開發依賴 (--dev)", True),
+            ],
+            default=False,
+        )
+        if group is None:
+            ui.info("👋 已取消操作。")
+            return 0
+        ui.info(f"📥 正在安裝 {', '.join(packages)}...")
+        output = uv_client.add(packages, dev=bool(group))
+        if output:
+            ui.info(output)
+        ui.success("✅ 套件新增完成！")
+        return 0
+
+    if action == "remove":
+        dep_choices: list[Choice] = [
+            Choice(f"📦 {pkg}（一般依賴）", (pkg, False)) for pkg in project_info.dependencies
+        ]
+        dep_choices.extend(
+            Choice(f"🧪 {pkg}（--dev 開發依賴）", (pkg, True))
+            for pkg in project_info.dev_dependencies
+        )
+        dep_choices.append(Choice("⌨️ 手動輸入其他套件名稱", ("__manual__", False)))
+        dep_choices.append(Choice("👋 取消", ("__cancel__", False)))
+
+        picked = ui.select("請選擇要移除的套件", dep_choices)
+        if picked is None or picked[0] == "__cancel__":
+            ui.info("👋 已取消操作。")
+            return 0
+
+        pkg_name, is_dev = picked
+        if pkg_name == "__manual__":
+            raw_pkg = ui.text(
+                "請輸入要移除的套件名稱",
+                validate=lambda v: None if v.strip() else "請輸入套件名稱。",
+            )
+            if raw_pkg is None:
+                ui.info("👋 已取消操作。")
+                return 0
+            pkg_name = raw_pkg.strip()
+            dev_ans = ui.confirm("此套件是否位於 --dev 開發依賴群組？", default=False)
+            if dev_ans is None:
+                ui.info("👋 已取消操作。")
+                return 0
+            is_dev = dev_ans
+
+        confirmed = ui.confirm(
+            f"⚠️ 確定要從專案移除套件 '{pkg_name}'（{'--dev' if is_dev else '一般依賴'}）嗎？",
+            default=False,
+        )
+        if not confirmed:
+            ui.info("👋 已取消移除。")
+            return 0
+
+        ui.info(f"🗑️ 正在移除 {pkg_name}...")
+        output = uv_client.remove([pkg_name], dev=is_dev)
+        if output:
+            ui.info(output)
+        ui.success(f"✅ 已移除套件 '{pkg_name}'！")
+        return 0
+
+    if action == "sync":
+        ui.info("🔄 正在同步環境與依賴 (uv sync --dev)...")
+        output = uv_client.sync(dev=True)
+        if output:
+            ui.info(output)
+        ui.success("✅ 環境同步完成！")
+        return 0
+
+    if action == "venv":
+        clear = False
+        if project_info.has_venv:
+            confirmed = ui.confirm(
+                "⚠️ 偵測到 .venv 已存在，確定要清空並重建虛擬環境嗎？",
+                default=False,
+            )
+            if not confirmed:
+                ui.info("👋 已取消重建 .venv。")
+                return 0
+            clear = True
+        ui.info("🐍 正在建立虛擬環境 (uv venv)...")
+        output = uv_client.venv(clear=clear)
+        if output:
+            ui.info(output)
+        ui.success("✅ 虛擬環境 .venv 準備完成！")
+        return 0
+
+    if action == "tool_install":
+        confirmed = ui.confirm(
+            "⚠️ 這會以 --force 覆寫全域已安裝的 CLI 工具，確定要執行嗎？",
+            default=False,
+        )
+        if not confirmed:
+            ui.info("👋 已取消安裝。")
+            return 0
+        ui.info("🛠️ 正在執行本機全域可編輯安裝 (uv tool install --editable . --force)...")
+        output = uv_client.tool_install_editable()
+        if output:
+            ui.info(output)
+        ui.success("✅ 全域可編輯安裝完成！")
+        return 0
+
+    return 0
 
 
 def _run_clone_workflow(
@@ -372,6 +802,10 @@ def run_non_repo_workflow(
     git: GitClient,
     github: GitHubService,
     config: ConfigSnapshot,
+    *,
+    scaffolder: ProjectScaffolder | None = None,
+    prefs: InitPreferences | None = None,
+    prefs_path: Path | None = None,
 ) -> int:
     """Entry workflow when the current working directory is outside a Git repository."""
     ui.info("🔍 目前目錄不是 Git 倉庫。")
@@ -379,18 +813,18 @@ def run_non_repo_workflow(
         "請選擇要執行的操作",
         [
             Choice("📥 複製現有的 GitHub 遠端專案 (Clone)", "clone"),
-            Choice("✨ 建立全新的 uv Python 專案 (Create New)", "create"),
-            Choice("⚙️ 設定與 Token 管理 (Config)", "config"),
+            Choice("✨ 建立全新專案 (Python / Web / React / Git)", "create"),
+            Choice("⚙️ 設定與偏好管理 (Config)", "config"),
             Choice("👋 離開", "exit"),
         ],
         default="clone",
     )
     if action == "create":
-        return _run_create_project_workflow(ui, git)
+        return run_create_project_workflow(ui, git, scaffolder=scaffolder, prefs=prefs)
     if action == "clone":
         return _run_clone_workflow(ui, git, github, config)
     if action == "config":
-        return run_config_workflow(ui, config, init_only=False)
+        return run_config_workflow(ui, config, init_only=False, prefs_path=prefs_path)
     ui.info("👋 已離開。")
     return 0
 
@@ -400,29 +834,40 @@ def run_config_workflow(
     config: ConfigSnapshot,
     *,
     init_only: bool = False,
+    prefs_path: Path | None = None,
 ) -> int:
-    """Inspect current gitit configuration and optionally initialize `~/.config/gitit/.env`."""
+    """Inspect current gitit configuration and optionally initialize `.env` and `config.toml`."""
+    resolved_prefs_path = (
+        prefs_path if prefs_path is not None else config.global_config_path.parent / "config.toml"
+    )
     if init_only:
-        path, created = write_env_template(config.global_config_path)
-        if created:
-            ui.success(f"✨ 已建立全域設定檔範本：{path}")
-            ui.info(
-                "💡 請填入 GITHUB_USERNAME 與 GITHUB_TOKEN，即可解鎖私有倉庫 Clone 與一鍵 Publish。"
-            )
+        env_path, env_created = write_env_template(config.global_config_path)
+        if env_created:
+            ui.success(f"✨ 已建立全域認證檔範本：{env_path}")
         else:
-            ui.info(f"ℹ️ 全域設定檔已存在：{path}（未覆蓋原有內容）")
+            ui.info(f"ℹ️ 全域認證檔已存在：{env_path}（未覆蓋原有內容）")
+
+        toml_path, toml_created = write_prefs_template(resolved_prefs_path)
+        if toml_created:
+            ui.success(f"✨ 已建立初始化偏好檔範本：{toml_path}")
+        else:
+            ui.info(f"ℹ️ 初始化偏好檔已存在：{toml_path}（未覆蓋原有內容）")
         return 0
 
-    ui.info("🐙 [gitit] 設定狀態檢視")
+    ui.info("🐙 [gitit] 設定與偏好狀態")
     ui.info(
-        f"📂 標準全域設定檔：{config.global_config_path} "
+        f"📂 GitHub 認證檔：{config.global_config_path} "
         f"({'已建立' if config.global_config_path.exists() else '尚未建立'})"
+    )
+    ui.info(
+        f"🧩 專案初始化偏好檔：{resolved_prefs_path} "
+        f"({'已建立' if resolved_prefs_path.exists() else '尚未建立'})"
     )
     if config.loaded_from:
         sources = ", ".join(str(p) for p in config.loaded_from)
-        ui.info(f"📄 已載入設定來源：{sources}")
+        ui.info(f"📄 已載入認證來源：{sources}")
     else:
-        ui.info("📄 已載入設定來源：無（僅檢查環境變數）")
+        ui.info("📄 已載入認證來源：無（僅檢查環境變數）")
 
     ui.info(f"👤 GITHUB_USERNAME：{config.username or '未設定'}")
     ui.info(f"🔑 GITHUB_TOKEN   ：{_mask_secret(config.token)}")
@@ -430,6 +875,17 @@ def run_config_workflow(
 
     if not config.global_config_path.exists():
         _offer_env_template_creation(ui, config)
+
+    if not resolved_prefs_path.exists():
+        should_create_prefs = ui.confirm(
+            f"是否要在 '{resolved_prefs_path}' 建立專案初始化偏好檔 (config.toml)？",
+            default=True,
+        )
+        if should_create_prefs:
+            path, created = write_prefs_template(resolved_prefs_path)
+            if created:
+                ui.success(f"✨ 已建立初始化偏好檔：{path}")
+                ui.info("💡 你可以自由編輯該檔，自訂預設 Python 版本、目錄結構與額外資料夾。")
     return 0
 
 
@@ -658,19 +1114,39 @@ def run_smart_workflow(
     git: GitClient,
     github: GitHubService,
     config: ConfigSnapshot,
+    *,
+    scaffolder: ProjectScaffolder | None = None,
+    uv_client: UvClient | None = None,
+    prefs: InitPreferences | None = None,
+    prefs_path: Path | None = None,
 ) -> int:
     """Default no-argument `gitit` interactive hub with context-aware defaults."""
-    ui.info("🐙 [gitit] 互動式 Git 提交輔助工具")
+    ui.info("🐙 [gitit] 互動式開發工作流工具（Git / Init / uv）")
     _notify_legacy_env_if_needed(ui, config)
 
+    resolved_prefs_path = (
+        prefs_path
+        if prefs_path is not None
+        else get_global_prefs_path(config.global_config_path.parent.parent.parent)
+    )
+
     if not git.is_repository():
-        return run_non_repo_workflow(ui, git, github, config)
+        return run_non_repo_workflow(
+            ui,
+            git,
+            github,
+            config,
+            scaffolder=scaffolder,
+            prefs=prefs,
+            prefs_path=resolved_prefs_path,
+        )
 
     is_first_commit = not git.has_commits()
     changed_files = git.get_changed_files()
     has_origin = git.has_remote("origin")
     unpushed = git.get_unpushed_commits() if (not is_first_commit and has_origin) else []
     branch = git.get_current_branch() or "HEAD"
+    uv_info = inspect_uv_project(git.cwd)
 
     if is_first_commit and not changed_files:
         ui.info(
@@ -700,7 +1176,9 @@ def run_smart_workflow(
         choices.append(Choice(f"🚀 推送未同步提交（共 {len(unpushed)} 筆）", "push"))
     if not is_first_commit:
         choices.append(Choice("📜 查看提交紀錄 (Log)", "log"))
-    choices.append(Choice("⚙️ 設定與 Token 管理 (Config)", "config"))
+    if uv_info.is_uv_project:
+        choices.append(Choice("📦 Python / uv 環境與套件管理", "uv"))
+    choices.append(Choice("⚙️ 設定與偏好管理 (Config)", "config"))
     choices.append(Choice("👋 離開", "exit"))
 
     action = ui.select("請選擇要執行的操作", choices, default=choices[0].value)
@@ -724,6 +1202,9 @@ def run_smart_workflow(
         )
     if action == "log":
         return run_log_workflow(ui, git, plain=False)
+    if action == "uv":
+        active_uv = uv_client if uv_client is not None else UvClient(cwd=git.cwd)
+        return run_uv_workflow(ui, active_uv, uv_info)
     if action == "config":
-        return run_config_workflow(ui, config, init_only=False)
+        return run_config_workflow(ui, config, init_only=False, prefs_path=resolved_prefs_path)
     return 0

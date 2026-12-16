@@ -1,0 +1,68 @@
+import subprocess
+
+import pytest
+
+from gitit.git_ops import GitCommandError
+from gitit.uv_ops import UvClient, inspect_uv_project
+
+
+def test_inspect_uv_project_returns_false_without_pyproject(tmp_path):
+    info = inspect_uv_project(tmp_path)
+    assert info.is_uv_project is False
+    assert info.has_scripts is False
+    assert info.dependencies == ()
+
+
+def test_inspect_uv_project_reads_scripts_venv_and_dependencies(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        'dependencies = ["questionary>=2.1.0", "python-dotenv==1.2.3"]\n'
+        '[project.scripts]\ndemo = "demo.cli:main"\n'
+        '[dependency-groups]\ndev = ["pytest>=8.3", "ruff"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / ".venv").mkdir()
+
+    info = inspect_uv_project(tmp_path)
+    assert info.is_uv_project is True
+    assert info.project_name == "demo"
+    assert info.has_scripts is True
+    assert info.has_venv is True
+    assert info.dependencies == ("questionary", "python-dotenv")
+    assert info.dev_dependencies == ("pytest", "ruff")
+
+
+def test_uv_client_constructs_exact_commands(tmp_path):
+    recorded: list[list[str]] = []
+
+    def fake_runner(cmd, **kwargs):
+        recorded.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    client = UvClient(cwd=tmp_path, runner=fake_runner)
+    client.add(["httpx", "rich"], dev=False)
+    client.add(["pytest"], dev=True)
+    client.remove(["rich"], dev=False)
+    client.remove(["pytest"], dev=True)
+    client.sync(dev=True)
+    client.venv(clear=True)
+    client.tool_install_editable()
+
+    assert recorded == [
+        ["uv", "add", "httpx", "rich"],
+        ["uv", "add", "--dev", "pytest"],
+        ["uv", "remove", "rich"],
+        ["uv", "remove", "--dev", "pytest"],
+        ["uv", "sync", "--dev"],
+        ["uv", "venv", "--clear"],
+        ["uv", "tool", "install", "--editable", ".", "--force"],
+    ]
+
+
+def test_uv_client_raises_git_command_error_on_failure(tmp_path):
+    def fake_runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="package not found")
+
+    client = UvClient(cwd=tmp_path, runner=fake_runner)
+    with pytest.raises(GitCommandError, match="package not found"):
+        client.add(["nonexistent-pkg"])

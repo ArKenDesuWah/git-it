@@ -11,7 +11,12 @@ from gitit.config import load_config
 from gitit.git_ops import GitClient, GitCommandError
 from gitit.github_api import GitHubClient
 from gitit.ui import QuestionaryUI
-from gitit.workflows import run_config_workflow, run_log_workflow, run_smart_workflow
+from gitit.workflows import (
+    run_config_workflow,
+    run_create_project_workflow,
+    run_log_workflow,
+    run_smart_workflow,
+)
 
 
 def _positive_int(raw: str) -> int:
@@ -28,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level CLI parser with subcommand extensibility."""
     parser = argparse.ArgumentParser(
         prog="gitit",
-        description="互動式 Git 提交輔助工具，整合 Conventional Commits 與 Gitmoji。",
+        description="互動式開發工作流工具，整合多類型專案初始化、Git/GitHub 與 Python (uv) 管理。",
     )
     parser.add_argument(
         "-V",
@@ -41,12 +46,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     config_parser = subparsers.add_parser(
         "config",
-        help="檢視目前設定狀態或建立 ~/.config/gitit/.env 範本",
+        help="檢視目前設定與偏好狀態，或建立 ~/.config/gitit/ 範本",
     )
     config_parser.add_argument(
         "--init",
         action="store_true",
-        help="直接建立全域設定檔範本（若已存在則不覆蓋）",
+        help="直接建立全域認證與初始化偏好範本（若已存在則不覆蓋）",
+    )
+
+    subparsers.add_parser(
+        "init",
+        help="互動式建立全新專案（Python / 靜態網頁 / React+Vite / Git）",
     )
 
     log_parser = subparsers.add_parser(
@@ -95,6 +105,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_config_workflow(ui=ui, config=load_config(), init_only=bool(args.init))
 
         git = GitClient()
+        if args.command == "init":
+            return run_create_project_workflow(ui=ui, git=git)
+
         if args.command == "log":
             is_interactive_tty = sys.stdin.isatty() and sys.stdout.isatty()
             use_plain = bool(args.plain) or not is_interactive_tty

@@ -1,0 +1,137 @@
+"""uv environment and dependency management operations for gitit."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import tomllib
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from gitit.git_ops import GitCommandError
+
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _extract_dep_name(spec: str) -> str | None:
+    match = _REQ_NAME_RE.match(spec)
+    return match.group(1) if match else None
+
+
+@dataclass(frozen=True)
+class UvProjectInfo:
+    """Detected Python/uv project metadata from `pyproject.toml`."""
+
+    is_uv_project: bool
+    project_name: str | None = None
+    has_scripts: bool = False
+    has_venv: bool = False
+    dependencies: tuple[str, ...] = ()
+    dev_dependencies: tuple[str, ...] = ()
+
+
+def inspect_uv_project(cwd: Path) -> UvProjectInfo:
+    """Inspect a directory for a valid `pyproject.toml`, scripts, `.venv`, and dependencies."""
+    pyproject = cwd / "pyproject.toml"
+    try:
+        if not pyproject.is_file():
+            return UvProjectInfo(is_uv_project=False)
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return UvProjectInfo(is_uv_project=False)
+
+    project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    dep_groups = (
+        data.get("dependency-groups") if isinstance(data.get("dependency-groups"), dict) else {}
+    )
+    scripts = project.get("scripts") if isinstance(project.get("scripts"), dict) else {}
+
+    raw_deps = project.get("dependencies") if isinstance(project.get("dependencies"), list) else []
+    raw_dev = dep_groups.get("dev") if isinstance(dep_groups.get("dev"), list) else []
+
+    deps = tuple(
+        name for item in raw_deps if isinstance(item, str) and (name := _extract_dep_name(item))
+    )
+    dev_deps = tuple(
+        name for item in raw_dev if isinstance(item, str) and (name := _extract_dep_name(item))
+    )
+
+    project_name = project.get("name") if isinstance(project.get("name"), str) else None
+    has_venv = (cwd / ".venv").is_dir()
+
+    return UvProjectInfo(
+        is_uv_project=True,
+        project_name=project_name,
+        has_scripts=bool(scripts),
+        has_venv=has_venv,
+        dependencies=deps,
+        dev_dependencies=dev_deps,
+    )
+
+
+class UvClient:
+    """Encapsulates `uv` CLI commands for a Python project working directory."""
+
+    def __init__(
+        self,
+        cwd: Path | None = None,
+        *,
+        runner: Callable[..., Any] = subprocess.run,
+    ) -> None:
+        self.cwd = cwd if cwd is not None else Path.cwd()
+        self._runner = runner
+
+    def _run(self, cmd: Sequence[str]) -> str:
+        try:
+            result = self._runner(
+                list(cmd),
+                cwd=self.cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except FileNotFoundError as exc:
+            raise GitCommandError("系統找不到 `uv` 指令，請先安裝 uv。") from exc
+
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "uv 執行失敗").strip()
+            raise GitCommandError(
+                detail,
+                cmd=cmd,
+                returncode=result.returncode,
+                stdout=result.stdout,
+                stderr=result.stderr,
+            )
+        return (result.stdout or result.stderr or "").strip()
+
+    def add(self, packages: Sequence[str], *, dev: bool = False) -> str:
+        cmd = ["uv", "add"]
+        if dev:
+            cmd.append("--dev")
+        cmd.extend(packages)
+        return self._run(cmd)
+
+    def remove(self, packages: Sequence[str], *, dev: bool = False) -> str:
+        cmd = ["uv", "remove"]
+        if dev:
+            cmd.append("--dev")
+        cmd.extend(packages)
+        return self._run(cmd)
+
+    def sync(self, *, dev: bool = True) -> str:
+        cmd = ["uv", "sync"]
+        if dev:
+            cmd.append("--dev")
+        return self._run(cmd)
+
+    def venv(self, *, clear: bool = False) -> str:
+        cmd = ["uv", "venv"]
+        if clear:
+            cmd.append("--clear")
+        return self._run(cmd)
+
+    def tool_install_editable(self) -> str:
+        return self._run(["uv", "tool", "install", "--editable", ".", "--force"])

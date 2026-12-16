@@ -4,11 +4,18 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from gitit.config import ConfigSnapshot, load_config
+from gitit.config import ConfigSnapshot, InitPreferences, load_config
 from gitit.git_ops import GitClient, PushResult
 from gitit.github_api import CreateRepoResult, FetchReposResult, GitHubRepo
+from gitit.project_init import ProjectScaffolder
 from gitit.ui import Choice
-from gitit.workflows import run_config_workflow, run_log_workflow, run_smart_workflow
+from gitit.uv_ops import UvClient
+from gitit.workflows import (
+    run_config_workflow,
+    run_log_workflow,
+    run_smart_workflow,
+    run_uv_workflow,
+)
 
 
 class FakeUI:
@@ -459,3 +466,133 @@ def test_log_workflow_interactive_filter_by_type_and_clear(tmp_path):
         c.label for c in restored_choices if c.value not in ("__filter__", "__exit__")
     ]
     assert len(restored_labels) == 3
+
+
+def test_hub_exposes_uv_menu_and_requires_confirm_on_dangerous_remove(tmp_path):
+    repo = tmp_path / "py-repo"
+    git = _init_repo(repo)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "py-repo"\nversion = "0.1.0"\ndependencies = ["httpx>=0.27"]\n'
+        '[project.scripts]\npyrepo = "py_repo.cli:main"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "pyproject.toml")
+    git.commit("🎉 init(init): initial commit")
+
+    uv_cmds: list[list[str]] = []
+
+    def fake_uv_runner(cmd, **kwargs):
+        uv_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="done", stderr="")
+
+    uv_client = UvClient(cwd=repo, runner=fake_uv_runner)
+    cfg = load_config(cwd=repo, home=tmp_path / "home", environ={})
+
+    # 1. User chooses uv -> remove -> httpx -> declines danger confirm (False) -> no uv call
+    ui_cancel = FakeUI(selects=["uv", "remove", ("httpx", False)], confirms=[False])
+    code = run_smart_workflow(
+        ui=ui_cancel,
+        git=git,
+        github=FakeGitHub(),
+        config=cfg,
+        uv_client=uv_client,
+    )
+    assert code == 0
+    assert uv_cmds == []
+    assert "uv" in [c.value for c in ui_cancel.select_prompts[0][1]]
+
+    # 2. User confirms danger prompt (True) -> executes uv remove
+    ui_ok = FakeUI(selects=["uv", "remove", ("httpx", False)], confirms=[True])
+    code2 = run_smart_workflow(
+        ui=ui_ok,
+        git=git,
+        github=FakeGitHub(),
+        config=cfg,
+        uv_client=uv_client,
+    )
+    assert code2 == 0
+    assert uv_cmds == [["uv", "remove", "httpx"]]
+
+
+def test_uv_workflow_requires_confirm_for_existing_venv_and_force_tool_install(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "cli-app"\nversion = "0.1.0"\n'
+        '[project.scripts]\ncliapp = "cli_app.cli:main"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / ".venv").mkdir()
+
+    from gitit.uv_ops import inspect_uv_project
+
+    info = inspect_uv_project(tmp_path)
+    uv_cmds: list[list[str]] = []
+
+    def fake_runner(cmd, **kwargs):
+        uv_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    uv_client = UvClient(cwd=tmp_path, runner=fake_runner)
+
+    # Decline rebuilding existing .venv -> aborted
+    run_uv_workflow(FakeUI(selects=["venv"], confirms=[False]), uv_client, info)
+    assert uv_cmds == []
+
+    # Confirm force editable tool install -> runs command
+    run_uv_workflow(FakeUI(selects=["tool_install"], confirms=[True]), uv_client, info)
+    assert uv_cmds == [["uv", "tool", "install", "--editable", ".", "--force"]]
+
+
+def test_non_repo_create_web_project_and_python_prefs_defaults(tmp_path):
+    workdir = tmp_path / "workspace"
+    workdir.mkdir()
+    git = GitClient(cwd=workdir)
+    cfg = load_config(cwd=workdir, home=tmp_path / "home", environ={})
+
+    # 1. Create a Zero-build Web project from plain `gitit` hub
+    ui_web = FakeUI(
+        selects=["create", "web"],
+        texts=["my-site"],
+        checkboxes=[["assets"]],
+        confirms=[False],
+    )
+    code = run_smart_workflow(ui=ui_web, git=git, github=FakeGitHub(), config=cfg)
+    assert code == 0
+    assert (workdir / "my-site" / "index.html").is_file()
+    assert (workdir / "my-site" / "assets").is_dir()
+
+    # 2. Create a Python project honoring InitPreferences (3.13, src, tests + docs pre-checked)
+    def fake_py_runner(cmd, **kwargs):
+        if cmd[:2] == ["uv", "init"]:
+            target = Path(cmd[-1])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "main.py").write_text("print('hi')\n", encoding="utf-8")
+            (target / "pyproject.toml").write_text(
+                '[project]\nname = "demo-py"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.run(cmd, **kwargs)
+
+    scaffolder = ProjectScaffolder(runner=fake_py_runner)
+    prefs = InitPreferences(python_version="3.13", python_extra_dirs=("tests", "docs"))
+    ui_py = FakeUI(
+        selects=["create", "python", "3.13", "src"],
+        texts=["demo-py", "demo_py"],
+        checkboxes=[["tests", "docs"]],
+        confirms=[False, False, False],  # cli=False, venv=False, initial_commit=False
+    )
+    code_py = run_smart_workflow(
+        ui=ui_py,
+        git=git,
+        github=FakeGitHub(),
+        config=cfg,
+        scaffolder=scaffolder,
+        prefs=prefs,
+    )
+    assert code_py == 0
+    # Verify checkbox pre-checked tests & docs from prefs, leaving scripts unchecked
+    _, extra_choices = ui_py.checkbox_prompts[0]
+    checked_map = {c.value: c.checked for c in extra_choices}
+    assert checked_map == {"tests": True, "docs": True, "scripts": False}
+    assert not (workdir / "demo-py" / "main.py").exists()
+    assert (workdir / "demo-py" / "src" / "demo_py" / "__init__.py").is_file()
