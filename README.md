@@ -6,9 +6,10 @@
 
 ## ✨ Core Features
 
-- **Smart Entry Navigation**:
-  - **Inside a Git repository**: Guides you through file selection, staging sync, Gitmoji + required-scope commit composition, and safe remote push / one-click GitHub publish.
-  - **Outside a Git repository**: Offers to either **📥 Clone a GitHub repository** (public or private) or **✨ Create a new `uv` Python project** (with automatic fallback to `git init` if `uv` is unavailable, plus optional `.venv` creation).
+- **Zero-Memorization Interactive Hub (`gitit`)**:
+  - Remember just **one command**: `gitit`.
+  - **Inside a Git repository**: Automatically detects repo status and highlights the most relevant next action by default (Commit changes, Push unpushed commits, Publish to GitHub, or Browse Commit Log), while keeping **Log** and **Config** reachable directly from the menu.
+  - **Outside a Git repository**: Offers **📥 Clone a GitHub repository**, **✨ Create a new `uv` Python project** (with `git init` fallback and optional `.venv`), and **⚙️ Config / Token setup**.
 - **Accurate Staging & Unicode Support**:
   - Parses `git status --porcelain=v1 -z -uall` to handle nested untracked files, spaces, Unicode/CJK filenames, and renames (`old -> new`) accurately.
   - Synchronizes the Git index with your checkbox selection—unchecking a previously staged file cleanly unstages it before committing.
@@ -16,8 +17,8 @@
   - Powered by `questionary` (`prompt_toolkit`) for smooth arrow/space navigation and clean rendering on Windows, macOS, and Linux terminals.
 - **Safety-First Git Operations**:
   - Every subprocess uses argument lists (no shell injection), avoids forced overwrites or automatic rebases, blocks publishing empty 0-commit repositories, automatically sets upstream (`git push -u origin <branch>`) for untracked branches, and offers safe `git pull` guidance on non-fast-forward rejection.
-- **Interactive Commit History (`gitit log`)**:
-  - Browse recent commits interactively, inspect full commit messages and `--stat` summaries, expand full diffs on demand, and filter by `--type`, `--search`, `--all`, `-n/--limit`, or `--plain`.
+- **Interactive Commit History & Filtering**:
+  - Browse recent commits directly from the `gitit` menu (or `gitit log`), inspect full commit messages and `--stat` summaries, expand full diffs on demand, and filter interactively by commit type, keyword, or all branches—no CLI flags to memorize.
 - **On-Demand GitHub Token Configuration**:
   - Local commit and push workflows work immediately without a token; `GITHUB_TOKEN` is checked only when using GitHub API features (private repo Clone or one-click Publish).
 
@@ -129,18 +130,20 @@ uv tool install --editable . --force
 
 ## 🐙 Usage
 
-Run `gitit` in any directory:
+You only need to remember **one command** in any directory:
 
 ```bash
 gitit
 ```
 
-Other CLI commands and flags:
+`gitit` opens a context-aware interactive menu with the most likely action pre-selected (Commit, Push, Publish, Log, Config, Clone, or Create Project).
+
+Optional CLI shortcuts (for scripting or power users):
 
 ```bash
 gitit --help                       # Show usage and available commands
 gitit --version                    # Show installed gitit version
-gitit log                          # Interactive commit history browser
+gitit log                          # Jump straight to interactive commit history
 gitit log -n 10 --type feat        # Filter recent commits by type
 gitit log --all --search cli       # Search across all branches
 gitit log --plain                  # Non-interactive plain-text log
