@@ -10,7 +10,7 @@ This file captures `gitit`-specific architecture boundaries, commands, and contr
 
 ## Module Seams (`src/gitit/`)
 
-- `cli.py` — `argparse` CLI surface (`gitit`, `--help`, `--version`, `gitit config [--init]`) and top-level error/exit-code handling.
+- `cli.py` — `argparse` CLI surface (`gitit`, `--help`, `--version`, `gitit config [--init]`, `gitit log [-n|--all|--type|--search|--plain]`) and top-level error/exit-code handling.
 - `workflows.py` — Interactive workflow orchestration; depends on `Prompter`, `GitClient`, `GitHubService`, and `ConfigSnapshot` via injection.
 - `git_ops.py` — All `git` and `uv` subprocess execution, `--porcelain=v1 -z -uall` parsing, index synchronization (`sync_staging`), upstream/commit state checks, safe pull/push. Never calls `sys.exit()`.
 - `commit_rules.py` — Canonical `COMMIT_TYPES` list (kept in sync with `cliff.toml`), scope normalization/validation (required lowercase), and Conventional Commit formatting.

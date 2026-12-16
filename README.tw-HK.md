@@ -16,6 +16,8 @@
   - 採用 `questionary`（基於 `prompt_toolkit`），在 Windows、macOS 與 Linux 終端機皆可穩定操作方向鍵與空白鍵勾選。
 - **安全優先的 Git 操作**：
   - 所有子程序皆以參數列表傳遞（避免 Shell Injection），不含任何強制覆蓋或自動 rebase；禁止對尚未有任何 Commit 的空倉庫誤觸 Publish；未設定 upstream 的新分支會自動引導 `git push -u origin <branch>`；遠端落後遭拒時則引導安全執行標準 `git pull`。
+- **互動式歷史紀錄瀏覽（`gitit log`）**：
+  - 以互動選單檢視最近 Commit、展開完整訊息與 `--stat` 變更統計、按需檢視完整 diff，並支援 `--type`、`--search`、`--all`、`-n/--limit` 與 `--plain` 輸出。
 - **按需檢查的 GitHub 設定**：
   - 日常本地 Commit 與 Push 完全不需設定 Token；僅在使用私有倉庫 Clone 或一鍵 Publish 等 GitHub API 功能時才會檢查並引導設定。
 
@@ -138,10 +140,14 @@ gitit
 其他常用指令與旗標：
 
 ```bash
-gitit --help          # 檢視使用說明與可用子命令
-gitit --version       # 顯示目前安裝版本
-gitit config          # 檢視設定來源與生效狀態
-gitit config --init   # 建立 ~/.config/gitit/.env 設定檔範本
+gitit --help                       # 檢視使用說明與可用子命令
+gitit --version                    # 顯示目前安裝版本
+gitit log                          # 互動式查看 Commit 歷史紀錄
+gitit log -n 10 --type feat        # 依 Commit 類型篩選最近紀錄
+gitit log --all --search cli       # 跨分支依關鍵字搜尋
+gitit log --plain                  # 純文字輸出（方便複製或 pipe）
+gitit config                       # 檢視設定來源與生效狀態
+gitit config --init                # 建立 ~/.config/gitit/.env 設定檔範本
 ```
 
 ## 🧪 開發與驗證指令
