@@ -34,6 +34,20 @@ def _clean_value(raw: str | None) -> str | None:
     return cleaned
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 @dataclass(frozen=True)
 class ConfigSnapshot:
     """Resolved gitit configuration without mutating process environment."""
@@ -79,13 +93,16 @@ def load_config(
         (local_env, False),
         (global_env, False),
     ]
-    if not global_env.exists() and legacy_env != local_env:
+    if not _safe_exists(global_env) and legacy_env != local_env:
         candidate_files.append((legacy_env, True))
 
     for file_path, is_legacy in candidate_files:
-        if not file_path.is_file():
+        if not _safe_is_file(file_path):
             continue
-        parsed = dotenv_values(file_path, encoding="utf-8")
+        try:
+            parsed = dotenv_values(file_path, encoding="utf-8")
+        except OSError:
+            continue
         loaded_from.append(file_path)
         contributed = False
         for key in ("GITHUB_USERNAME", "GITHUB_TOKEN"):
