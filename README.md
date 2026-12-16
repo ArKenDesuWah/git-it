@@ -1,6 +1,6 @@
 # 🐙 gitit
 
-> An interactive Git CLI integrating Conventional Commits and Gitmoji.
+> Get it done — a single-command interactive dev foundation CLI integrating **Project Init**, **Git / GitHub workflows**, and **Python (`uv`) management**.
 
 [![English](https://img.shields.io/badge/Language-English-6C5CE7?style=flat-square)](./README.md) [![繁體中文](https://img.shields.io/badge/語言-繁體中文-gray?style=flat-square)](./README.tw-HK.md)
 
@@ -8,8 +8,13 @@
 
 - **Zero-Memorization Interactive Hub (`gitit`)**:
   - Remember just **one command**: `gitit`.
-  - **Inside a Git repository**: Automatically detects repo status and highlights the most relevant next action by default (Commit changes, Push unpushed commits, Publish to GitHub, or Browse Commit Log), while keeping **Log** and **Config** reachable directly from the menu.
-  - **Outside a Git repository**: Offers **📥 Clone a GitHub repository**, **✨ Create a new `uv` Python project** (with `git init` fallback and optional `.venv`), and **⚙️ Config / Token setup**.
+  - **Inside a Git repository**: Automatically detects repo status and highlights the most relevant next action by default (Commit changes, Push unpushed commits, Publish to GitHub, or Browse Commit Log), while keeping **Log**, **Config**, and (for Python projects) **📦 Python / `uv` management** directly in the menu.
+  - **Outside a Git repository**: Offers **📥 Clone a GitHub repository**, **✨ Create a new project** (Python/`uv`, Zero-build Web, React+Vite, or blank Git), and **⚙️ Config & Preferences**.
+- **Multi-Type Project Init & Personal Preferences (`~/.config/gitit/config.toml`)**:
+  - Supports **Python (`uv`)** (explicit Python version defaulting to `3.13`, `src/<package>/` layout without a stray root `main.py` or flat layout, `hatchling` + `[tool.uv]` + optional CLI `[project.scripts]`, `.venv`), **Zero-build Web** (`index.html`), **React + Vite** (JS/JSX default, optional TS), and **Blank Git** repositories.
+  - Select optional folders (`tests/`, `docs/`, `scripts/`, etc.) per project, with your personal defaults stored locally in `~/.config/gitit/config.toml` (never committed into project repos).
+- **Integrated Python / `uv` Management**:
+  - Automatically appears in the hub menu when `pyproject.toml` is present: `uv add`, `uv remove`, `uv sync --dev`, `uv venv`, and editable `uv tool install` (when `[project.scripts]` exists)—with explicit safety confirmation before destructive or overwriting actions.
 - **Accurate Staging & Unicode Support**:
   - Parses `git status --porcelain=v1 -z -uall` to handle nested untracked files, spaces, Unicode/CJK filenames, and renames (`old -> new`) accurately.
   - Synchronizes the Git index with your checkbox selection—unchecking a previously staged file cleanly unstages it before committing.
@@ -35,7 +40,7 @@
 
 ### Quick Setup
 
-Create the global config template with one command:
+Create both the global credential template (`~/.config/gitit/.env`) and personal project-init preference file (`~/.config/gitit/config.toml`) with one command (or through `gitit` → `⚙️ Config`):
 
 ```bash
 gitit config --init
@@ -143,12 +148,13 @@ Optional CLI shortcuts (for scripting or power users):
 ```bash
 gitit --help                       # Show usage and available commands
 gitit --version                    # Show installed gitit version
+gitit init                         # Jump straight to multi-type project creation
 gitit log                          # Jump straight to interactive commit history
 gitit log -n 10 --type feat        # Filter recent commits by type
 gitit log --all --search cli       # Search across all branches
 gitit log --plain                  # Non-interactive plain-text log
-gitit config                       # Inspect active configuration and sources
-gitit config --init                # Create ~/.config/gitit/.env template
+gitit config                       # Inspect active credentials & init preferences
+gitit config --init                # Create ~/.config/gitit/.env & config.toml templates
 ```
 
 ## 🧪 Development & Verification
