@@ -135,3 +135,6 @@ class UvClient:
 
     def tool_install_editable(self) -> str:
         return self._run(["uv", "tool", "install", "--editable", ".", "--force"])
+
+    def tool_list(self) -> str:
+        return self._run(["uv", "tool", "list"])

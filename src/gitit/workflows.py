@@ -585,152 +585,167 @@ def _create_git_project(
     return 0
 
 
+def _display_uv_tool_list(ui: Prompter, uv_client: UvClient) -> None:
+    ui.info("📋 正在查詢本機全域已安裝的 uv 工具 (uv tool list)...")
+    try:
+        output = uv_client.tool_list()
+    except GitCommandError as exc:
+        ui.error(f"❌ 查詢失敗：{exc.message}")
+        return
+    if output:
+        ui.info(f"\n{output}\n")
+    else:
+        ui.info("ℹ️ 目前尚未透過 `uv tool` 安裝任何全域工具。")
+
+
 def run_uv_workflow(
     ui: Prompter,
     uv_client: UvClient,
     project_info: UvProjectInfo,
+    *,
+    back_label: str = "↩️ 返回主選單",
 ) -> int:
     """Interactive Python/uv environment and dependency management with safety confirmations."""
-    if not project_info.is_uv_project:
+    current_info = project_info
+    if not current_info.is_uv_project:
         ui.warning("⚠️ 目前目錄找不到有效的 pyproject.toml，無法使用 Python / uv 管理功能。")
         return 1
 
-    name = project_info.project_name or uv_client.cwd.name
-    venv_status = "已建立" if project_info.has_venv else "尚未建立"
-    ui.info(f"📦 [gitit] Python / uv 管理 — 專案：{name}｜.venv：{venv_status}")
+    while True:
+        name = current_info.project_name or uv_client.cwd.name
+        venv_status = "已建立" if current_info.has_venv else "尚未建立"
+        ui.info(f"📦 [gitit] Python / uv 管理 — 專案：{name}｜.venv：{venv_status}")
 
-    choices = [
-        Choice("➕ 新增套件依賴 (uv add)", "add"),
-        Choice("➖ 移除套件依賴 (uv remove)", "remove"),
-        Choice("🔄 同步環境與鎖檔 (uv sync --dev)", "sync"),
-        Choice("🐍 建立／重建虛擬環境 (uv venv)", "venv"),
-    ]
-    if project_info.has_scripts:
-        choices.append(
-            Choice("🛠️ 本機全域可編輯安裝 (uv tool install --editable . --force)", "tool_install")
-        )
-    choices.append(Choice("👋 離開", "exit"))
-
-    action = ui.select("請選擇 uv 操作", choices, default="sync")
-    if action in (None, "exit"):
-        return 0
-
-    if action == "add":
-        raw_pkgs = ui.text(
-            "請輸入要安裝的套件名稱（多個套件請用空白分隔）",
-            validate=lambda v: None if v.strip() else "請輸入至少一個套件名稱。",
-        )
-        if raw_pkgs is None:
-            ui.info("👋 已取消操作。")
-            return 0
-        packages = raw_pkgs.strip().split()
-        group = ui.select(
-            "要加入到哪個依賴群組？",
-            [
-                Choice("📦 一般執行依賴 (dependencies)", False),
-                Choice("🧪 開發依賴 (--dev)", True),
-            ],
-            default=False,
-        )
-        if group is None:
-            ui.info("👋 已取消操作。")
-            return 0
-        ui.info(f"📥 正在安裝 {', '.join(packages)}...")
-        output = uv_client.add(packages, dev=bool(group))
-        if output:
-            ui.info(output)
-        ui.success("✅ 套件新增完成！")
-        return 0
-
-    if action == "remove":
-        dep_choices: list[Choice] = [
-            Choice(f"📦 {pkg}（一般依賴）", (pkg, False)) for pkg in project_info.dependencies
+        choices = [
+            Choice("➕ 新增套件依賴 (uv add)", "add"),
+            Choice("➖ 移除套件依賴 (uv remove)", "remove"),
+            Choice("🔄 同步環境與鎖檔 (uv sync --dev)", "sync"),
+            Choice("🐍 建立／重建虛擬環境 (uv venv)", "venv"),
         ]
-        dep_choices.extend(
-            Choice(f"🧪 {pkg}（--dev 開發依賴）", (pkg, True))
-            for pkg in project_info.dev_dependencies
-        )
-        dep_choices.append(Choice("⌨️ 手動輸入其他套件名稱", ("__manual__", False)))
-        dep_choices.append(Choice("👋 取消", ("__cancel__", False)))
-
-        picked = ui.select("請選擇要移除的套件", dep_choices)
-        if picked is None or picked[0] == "__cancel__":
-            ui.info("👋 已取消操作。")
-            return 0
-
-        pkg_name, is_dev = picked
-        if pkg_name == "__manual__":
-            raw_pkg = ui.text(
-                "請輸入要移除的套件名稱",
-                validate=lambda v: None if v.strip() else "請輸入套件名稱。",
+        if current_info.has_scripts:
+            choices.append(
+                Choice(
+                    "🛠️ 本機全域可編輯安裝 (uv tool install --editable . --force)", "tool_install"
+                )
             )
-            if raw_pkg is None:
-                ui.info("👋 已取消操作。")
-                return 0
-            pkg_name = raw_pkg.strip()
-            dev_ans = ui.confirm("此套件是否位於 --dev 開發依賴群組？", default=False)
-            if dev_ans is None:
-                ui.info("👋 已取消操作。")
-                return 0
-            is_dev = dev_ans
+        choices.append(Choice("📋 查看已安裝的全域工具 (uv tool list)", "tool_list"))
+        choices.append(Choice(back_label, "back"))
 
-        confirmed = ui.confirm(
-            f"⚠️ 確定要從專案移除套件 '{pkg_name}'（{'--dev' if is_dev else '一般依賴'}）嗎？",
-            default=False,
-        )
-        if not confirmed:
-            ui.info("👋 已取消移除。")
+        action = ui.select("請選擇 uv 操作", choices, default="sync")
+        if action in (None, "back"):
             return 0
 
-        ui.info(f"🗑️ 正在移除 {pkg_name}...")
-        output = uv_client.remove([pkg_name], dev=is_dev)
-        if output:
-            ui.info(output)
-        ui.success(f"✅ 已移除套件 '{pkg_name}'！")
-        return 0
+        if action == "tool_list":
+            _display_uv_tool_list(ui, uv_client)
+        elif action == "add":
+            raw_pkgs = ui.text(
+                "請輸入要安裝的套件名稱（多個套件請用空白分隔）",
+                validate=lambda v: None if v.strip() else "請輸入至少一個套件名稱。",
+            )
+            if raw_pkgs is None:
+                ui.info("👋 已取消操作。")
+                continue
+            packages = raw_pkgs.strip().split()
+            group = ui.select(
+                "要加入到哪個依賴群組？",
+                [
+                    Choice("📦 一般執行依賴 (dependencies)", False),
+                    Choice("🧪 開發依賴 (--dev)", True),
+                ],
+                default=False,
+            )
+            if group is None:
+                ui.info("👋 已取消操作。")
+                continue
+            ui.info(f"📥 正在安裝 {', '.join(packages)}...")
+            output = uv_client.add(packages, dev=bool(group))
+            if output:
+                ui.info(output)
+            ui.success("✅ 套件新增完成！")
+        elif action == "remove":
+            dep_choices: list[Choice] = [
+                Choice(f"📦 {pkg}（一般依賴）", (pkg, False)) for pkg in current_info.dependencies
+            ]
+            dep_choices.extend(
+                Choice(f"🧪 {pkg}（--dev 開發依賴）", (pkg, True))
+                for pkg in current_info.dev_dependencies
+            )
+            dep_choices.append(Choice("⌨️ 手動輸入其他套件名稱", ("__manual__", False)))
+            dep_choices.append(Choice("↩️ 返回上一頁", ("__cancel__", False)))
 
-    if action == "sync":
-        ui.info("🔄 正在同步環境與依賴 (uv sync --dev)...")
-        output = uv_client.sync(dev=True)
-        if output:
-            ui.info(output)
-        ui.success("✅ 環境同步完成！")
-        return 0
+            picked = ui.select("請選擇要移除的套件", dep_choices)
+            if picked is None or picked[0] == "__cancel__":
+                ui.info("👋 已取消操作。")
+                continue
 
-    if action == "venv":
-        clear = False
-        if project_info.has_venv:
+            pkg_name, is_dev = picked
+            if pkg_name == "__manual__":
+                raw_pkg = ui.text(
+                    "請輸入要移除的套件名稱",
+                    validate=lambda v: None if v.strip() else "請輸入套件名稱。",
+                )
+                if raw_pkg is None:
+                    ui.info("👋 已取消操作。")
+                    continue
+                pkg_name = raw_pkg.strip()
+                dev_ans = ui.confirm("此套件是否位於 --dev 開發依賴群組？", default=False)
+                if dev_ans is None:
+                    ui.info("👋 已取消操作。")
+                    continue
+                is_dev = dev_ans
+
             confirmed = ui.confirm(
-                "⚠️ 偵測到 .venv 已存在，確定要清空並重建虛擬環境嗎？",
+                f"⚠️ 確定要從專案移除套件 '{pkg_name}'（{'--dev' if is_dev else '一般依賴'}）嗎？",
                 default=False,
             )
             if not confirmed:
-                ui.info("👋 已取消重建 .venv。")
-                return 0
-            clear = True
-        ui.info("🐍 正在建立虛擬環境 (uv venv)...")
-        output = uv_client.venv(clear=clear)
-        if output:
-            ui.info(output)
-        ui.success("✅ 虛擬環境 .venv 準備完成！")
-        return 0
+                ui.info("👋 已取消移除。")
+                continue
 
-    if action == "tool_install":
-        confirmed = ui.confirm(
-            "⚠️ 這會以 --force 覆寫全域已安裝的 CLI 工具，確定要執行嗎？",
-            default=False,
-        )
-        if not confirmed:
-            ui.info("👋 已取消安裝。")
-            return 0
-        ui.info("🛠️ 正在執行本機全域可編輯安裝 (uv tool install --editable . --force)...")
-        output = uv_client.tool_install_editable()
-        if output:
-            ui.info(output)
-        ui.success("✅ 全域可編輯安裝完成！")
-        return 0
+            ui.info(f"🗑️ 正在移除 {pkg_name}...")
+            output = uv_client.remove([pkg_name], dev=is_dev)
+            if output:
+                ui.info(output)
+            ui.success(f"✅ 已移除套件 '{pkg_name}'！")
+        elif action == "sync":
+            ui.info("🔄 正在同步環境與依賴 (uv sync --dev)...")
+            output = uv_client.sync(dev=True)
+            if output:
+                ui.info(output)
+            ui.success("✅ 環境同步完成！")
+        elif action == "venv":
+            clear = False
+            if current_info.has_venv:
+                confirmed = ui.confirm(
+                    "⚠️ 偵測到 .venv 已存在，確定要清空並重建虛擬環境嗎？",
+                    default=False,
+                )
+                if not confirmed:
+                    ui.info("👋 已取消重建 .venv。")
+                    continue
+                clear = True
+            ui.info("🐍 正在建立虛擬環境 (uv venv)...")
+            output = uv_client.venv(clear=clear)
+            if output:
+                ui.info(output)
+            ui.success("✅ 虛擬環境 .venv 準備完成！")
+        elif action == "tool_install":
+            confirmed = ui.confirm(
+                "⚠️ 這會以 --force 覆寫全域已安裝的 CLI 工具，確定要執行嗎？",
+                default=False,
+            )
+            if not confirmed:
+                ui.info("👋 已取消安裝。")
+                continue
+            ui.info("🛠️ 正在執行本機全域可編輯安裝 (uv tool install --editable . --force)...")
+            output = uv_client.tool_install_editable()
+            if output:
+                ui.info(output)
+            ui.success("✅ 全域可編輯安裝完成！")
 
-    return 0
+        refreshed = inspect_uv_project(uv_client.cwd)
+        if refreshed.is_uv_project:
+            current_info = refreshed
 
 
 def _run_clone_workflow(
@@ -804,29 +819,36 @@ def run_non_repo_workflow(
     config: ConfigSnapshot,
     *,
     scaffolder: ProjectScaffolder | None = None,
+    uv_client: UvClient | None = None,
     prefs: InitPreferences | None = None,
     prefs_path: Path | None = None,
 ) -> int:
     """Entry workflow when the current working directory is outside a Git repository."""
     ui.info("🔍 目前目錄不是 Git 倉庫。")
-    action = ui.select(
-        "請選擇要執行的操作",
-        [
-            Choice("📥 複製現有的 GitHub 遠端專案 (Clone)", "clone"),
-            Choice("✨ 建立全新專案 (Python / Web / React / Git)", "create"),
-            Choice("⚙️ 設定與偏好管理 (Config)", "config"),
-            Choice("👋 離開", "exit"),
-        ],
-        default="clone",
-    )
-    if action == "create":
-        return run_create_project_workflow(ui, git, scaffolder=scaffolder, prefs=prefs)
-    if action == "clone":
-        return _run_clone_workflow(ui, git, github, config)
-    if action == "config":
-        return run_config_workflow(ui, config, init_only=False, prefs_path=prefs_path)
-    ui.info("👋 已離開。")
-    return 0
+    while True:
+        action = ui.select(
+            "請選擇要執行的操作",
+            [
+                Choice("📥 複製現有的 GitHub 遠端專案 (Clone)", "clone"),
+                Choice("✨ 建立全新專案 (Python / Web / React / Git)", "create"),
+                Choice("📋 查看已安裝的全域工具 (uv tool list)", "tool_list"),
+                Choice("⚙️ 設定與偏好管理 (Config)", "config"),
+                Choice("👋 離開", "exit"),
+            ],
+            default="clone",
+        )
+        if action == "create":
+            run_create_project_workflow(ui, git, scaffolder=scaffolder, prefs=prefs)
+        elif action == "clone":
+            _run_clone_workflow(ui, git, github, config)
+        elif action == "tool_list":
+            active_uv = uv_client if uv_client is not None else UvClient(cwd=git.cwd)
+            _display_uv_tool_list(ui, active_uv)
+        elif action == "config":
+            run_config_workflow(ui, config, init_only=False, prefs_path=prefs_path)
+        else:
+            ui.info("👋 已離開。")
+            return 0
 
 
 def run_config_workflow(
@@ -979,6 +1001,7 @@ def run_log_workflow(
     commit_type: str | None = None,
     search: str | None = None,
     plain: bool = False,
+    back_label: str = "👋 離開",
 ) -> int:
     """Inspect repository commit history interactively or in plain-text mode."""
     if not git.is_repository():
@@ -1034,7 +1057,7 @@ def run_log_workflow(
         choices.extend(
             Choice(label=format_log_line(entry), value=entry.full_hash) for entry in entries
         )
-        choices.append(Choice(label="👋 離開", value="__exit__"))
+        choices.append(Choice(label=back_label, value="__exit__"))
 
         default_choice = entries[0].full_hash if entries else "__filter__"
         selected = ui.select("請選擇要檢視的 Commit", choices, default=default_choice)
@@ -1137,74 +1160,79 @@ def run_smart_workflow(
             github,
             config,
             scaffolder=scaffolder,
+            uv_client=uv_client,
             prefs=prefs,
             prefs_path=resolved_prefs_path,
         )
 
-    is_first_commit = not git.has_commits()
-    changed_files = git.get_changed_files()
-    has_origin = git.has_remote("origin")
-    unpushed = git.get_unpushed_commits() if (not is_first_commit and has_origin) else []
-    branch = git.get_current_branch() or "HEAD"
-    uv_info = inspect_uv_project(git.cwd)
+    while True:
+        is_first_commit = not git.has_commits()
+        changed_files = git.get_changed_files()
+        has_origin = git.has_remote("origin")
+        unpushed = git.get_unpushed_commits() if (not is_first_commit and has_origin) else []
+        branch = git.get_current_branch() or "HEAD"
+        uv_info = inspect_uv_project(git.cwd)
 
-    if is_first_commit and not changed_files:
-        ui.info(
-            "ℹ️ 目前是尚未有任何 Commit 的全新倉庫，且工作區沒有變更。"
-            "請先新增檔案後再執行 `gitit` 完成首次提交。"
-        )
-    elif not changed_files and not is_first_commit and has_origin and not unpushed:
-        ui.success(f"✅ 分支 '{branch}' 工作區乾淨，且所有進度皆已與遠端同步。")
-    else:
-        status_parts = [f"分支：{branch}"]
-        if changed_files:
-            status_parts.append(f"異動：{len(changed_files)} 個檔案")
+        if is_first_commit and not changed_files:
+            ui.info(
+                "ℹ️ 目前是尚未有任何 Commit 的全新倉庫，且工作區沒有變更。"
+                "請先新增檔案後再執行 `gitit` 完成首次提交。"
+            )
+        elif not changed_files and not is_first_commit and has_origin and not unpushed:
+            ui.success(f"✅ 分支 '{branch}' 工作區乾淨，且所有進度皆已與遠端同步。")
         else:
-            status_parts.append("工作區乾淨")
+            status_parts = [f"分支：{branch}"]
+            if changed_files:
+                status_parts.append(f"異動：{len(changed_files)} 個檔案")
+            else:
+                status_parts.append("工作區乾淨")
+            if unpushed:
+                status_parts.append(f"未推送：{len(unpushed)} 筆")
+            elif not is_first_commit and not has_origin:
+                status_parts.append("尚未綁定 origin")
+            ui.info(f"📍 {'｜'.join(status_parts)}")
+
+        choices: list[Choice] = []
+        if changed_files:
+            choices.append(
+                Choice(f"📝 暫存並提交變更（共 {len(changed_files)} 個異動檔案）", "commit")
+            )
+        if not is_first_commit and not has_origin:
+            choices.append(Choice("☁️ 一鍵發布至 GitHub (Publish)", "publish"))
         if unpushed:
-            status_parts.append(f"未推送：{len(unpushed)} 筆")
-        elif not is_first_commit and not has_origin:
-            status_parts.append("尚未綁定 origin")
-        ui.info(f"📍 {'｜'.join(status_parts)}")
+            choices.append(Choice(f"🚀 推送未同步提交（共 {len(unpushed)} 筆）", "push"))
+        if not is_first_commit:
+            choices.append(Choice("📜 查看提交紀錄 (Log)", "log"))
+        if uv_info.is_uv_project:
+            choices.append(Choice("📦 Python / uv 環境與套件管理", "uv"))
+        choices.append(Choice("⚙️ 設定與偏好管理 (Config)", "config"))
+        choices.append(Choice("👋 離開", "exit"))
 
-    choices: list[Choice] = []
-    if changed_files:
-        choices.append(Choice(f"📝 暫存並提交變更（共 {len(changed_files)} 個異動檔案）", "commit"))
-    if not is_first_commit and not has_origin:
-        choices.append(Choice("☁️ 一鍵發布至 GitHub (Publish)", "publish"))
-    if unpushed:
-        choices.append(Choice(f"🚀 推送未同步提交（共 {len(unpushed)} 筆）", "push"))
-    if not is_first_commit:
-        choices.append(Choice("📜 查看提交紀錄 (Log)", "log"))
-    if uv_info.is_uv_project:
-        choices.append(Choice("📦 Python / uv 環境與套件管理", "uv"))
-    choices.append(Choice("⚙️ 設定與偏好管理 (Config)", "config"))
-    choices.append(Choice("👋 離開", "exit"))
-
-    action = ui.select("請選擇要執行的操作", choices, default=choices[0].value)
-    if action == "commit":
-        return _run_commit_and_sync_workflow(
-            ui,
-            git,
-            github,
-            config,
-            changed_files=changed_files,
-            is_first_commit=is_first_commit,
-        )
-    if action == "publish":
-        return run_publish_workflow(ui, git, github, config)
-    if action == "push":
-        return run_push_workflow(
-            ui,
-            git,
-            unpushed_commits=unpushed,
-            confirm_before_push=False,
-        )
-    if action == "log":
-        return run_log_workflow(ui, git, plain=False)
-    if action == "uv":
-        active_uv = uv_client if uv_client is not None else UvClient(cwd=git.cwd)
-        return run_uv_workflow(ui, active_uv, uv_info)
-    if action == "config":
-        return run_config_workflow(ui, config, init_only=False, prefs_path=resolved_prefs_path)
-    return 0
+        action = ui.select("請選擇要執行的操作", choices, default=choices[0].value)
+        if action in (None, "exit"):
+            return 0
+        if action == "commit":
+            _run_commit_and_sync_workflow(
+                ui,
+                git,
+                github,
+                config,
+                changed_files=changed_files,
+                is_first_commit=is_first_commit,
+            )
+        elif action == "publish":
+            run_publish_workflow(ui, git, github, config)
+        elif action == "push":
+            run_push_workflow(
+                ui,
+                git,
+                unpushed_commits=unpushed,
+                confirm_before_push=False,
+            )
+        elif action == "log":
+            run_log_workflow(ui, git, plain=False, back_label="↩️ 返回主選單")
+        elif action == "uv":
+            active_uv = uv_client if uv_client is not None else UvClient(cwd=git.cwd)
+            run_uv_workflow(ui, active_uv, uv_info, back_label="↩️ 返回主選單")
+        elif action == "config":
+            run_config_workflow(ui, config, init_only=False, prefs_path=resolved_prefs_path)

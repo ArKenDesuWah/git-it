@@ -596,3 +596,61 @@ def test_non_repo_create_web_project_and_python_prefs_defaults(tmp_path):
     assert checked_map == {"tests": True, "docs": True, "scripts": False}
     assert not (workdir / "demo-py" / "main.py").exists()
     assert (workdir / "demo-py" / "src" / "demo_py" / "__init__.py").is_file()
+
+
+def test_hub_loop_returns_from_uv_and_log_submenus_to_main_menu(tmp_path):
+    repo = tmp_path / "py-repo"
+    git = _init_repo(repo)
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "py-repo"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "pyproject.toml")
+    git.commit("🎉 init(init): initial commit")
+
+    def fake_uv_runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="gitit v0.2.0\n- gitit", stderr="")
+
+    uv_client = UvClient(cwd=repo, runner=fake_uv_runner)
+    cfg = load_config(cwd=repo, home=tmp_path / "home", environ={})
+
+    # Hub -> uv -> tool_list -> back to hub -> log -> back to hub -> exit
+    ui = FakeUI(selects=["uv", "tool_list", "back", "log", "__exit__", "exit"])
+    code = run_smart_workflow(
+        ui=ui,
+        git=git,
+        github=FakeGitHub(),
+        config=cfg,
+        uv_client=uv_client,
+    )
+
+    assert code == 0
+    assert any("gitit v0.2.0" in msg for msg in ui.messages)
+    # Main hub was shown 3 times (initial, after uv back, after log back)
+    hub_prompts = [p for p in ui.select_prompts if p[0] == "請選擇要執行的操作"]
+    assert len(hub_prompts) == 3
+
+
+def test_non_repo_hub_can_list_uv_tools_and_return_to_menu(tmp_path):
+    workdir = tmp_path / "empty-dir"
+    workdir.mkdir()
+
+    def fake_uv_runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="ruff v0.17.7\n- ruff", stderr="")
+
+    uv_client = UvClient(cwd=workdir, runner=fake_uv_runner)
+    cfg = load_config(cwd=workdir, home=tmp_path / "home", environ={})
+
+    ui = FakeUI(selects=["tool_list", "exit"])
+    code = run_smart_workflow(
+        ui=ui,
+        git=GitClient(cwd=workdir),
+        github=FakeGitHub(),
+        config=cfg,
+        uv_client=uv_client,
+    )
+
+    assert code == 0
+    assert any("ruff v0.17.7" in msg for msg in ui.messages)
+    hub_prompts = [p for p in ui.select_prompts if p[0] == "請選擇要執行的操作"]
+    assert len(hub_prompts) == 2
