@@ -1,21 +1,20 @@
 [project]
 name = "gitit"
 version = "0.2.0"
-description = "An interactive Git CLI integrating Conventional Commits and Gitmoji"
+description = "Master Dev Manager: Interactive Git/uv CLI + PySide6 Desktop Workbench"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "ArKenDesuWah" }]
-requires-python = ">=3.11"
-keywords = ["git", "gitmoji", "conventional-commits", "cli", "github"]
+requires-python = ">=3.13"
+keywords = ["git", "gitmoji", "conventional-commits", "cli", "github", "dev-manager", "pyside6"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
+    "Environment :: X11 Applications :: Qt",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Version Control :: Git",
 ]
@@ -24,17 +23,27 @@ dependencies = [
     "questionary>=2.1.0",
 ]
 
+[project.optional-dependencies]
+app = [
+    "pyside6>=6.12",
+]
+
 [project.urls]
-Homepage = "https://github.com/inastory/github-submit-tool"
-Repository = "https://github.com/inastory/github-submit-tool"
-Issues = "https://github.com/inastory/github-submit-tool/issues"
+Homepage = "https://github.com/ArKenDesuWah/git-it"
+Repository = "https://github.com/ArKenDesuWah/git-it"
+Issues = "https://github.com/ArKenDesuWah/git-it/issues"
 
 [project.scripts]
 gitit = "gitit.cli:main"
 
+[project.gui-scripts]
+gitit-app = "gitit.desktop.entry:main_gui"
+
 [dependency-groups]
 dev = [
+    "pyside6>=6.12",
     "pytest>=8.3.0",
+    "pytest-qt>=4.5.0",
     "ruff>=0.8.0",
 ]
 
@@ -62,8 +71,8 @@ include = [
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py313"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "W", "B", "UP"]
+select = ["E", "F", "I", "W", "B", "UP", "SIM", "PT", "PERF", "PIE"]

@@ -33,4 +33,6 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Run pytest
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: uv run pytest -v
