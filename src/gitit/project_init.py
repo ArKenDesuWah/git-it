@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from gitit.git_ops import GitCommandError
+from gitit.git_ops import GitCommandError, subprocess_no_window_kwargs
 
 _INVALID_PROJECT_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _NON_IDENT_CHARS = re.compile(r"[^a-z0-9_]+")
@@ -171,6 +171,7 @@ class ProjectScaffolder:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **subprocess_no_window_kwargs(),
         )
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "未知錯誤").strip()

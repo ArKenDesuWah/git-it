@@ -6,10 +6,9 @@ from gitit.cli import build_parser, main
 
 def test_cli_version_flag_outputs_package_version(capsys):
     parser = build_parser()
-    try:
+    with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(["--version"])
-    except SystemExit as exc:
-        assert exc.code == 0
+    assert exc_info.value.code == 0
     captured = capsys.readouterr()
     assert __version__ in captured.out
 

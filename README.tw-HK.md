@@ -1,12 +1,16 @@
 # 🐙 gitit
 
-> Get it done — 整合 **多類型專案初始化（Init）**、**Git / GitHub 工作流** 與 **Python（`uv`）環境管理** 的單一入口互動式開發基礎工具。
+> Get it done — 結合單一入口互動式 CLI（`gitit`）與原生 **PySide6 桌面工作台（`gitit app` / `gitit-app`）** 的 **Master Dev Manager**，涵蓋多專案 Portfolio 管理、Git / GitHub 工作流、多類型專案初始化與 Python（`uv`）管理。
 
 [![English](https://img.shields.io/badge/Language-English-gray?style=flat-square)](./README.md) [![繁體中文](https://img.shields.io/badge/語言-繁體中文-6C5CE7?style=flat-square)](./README.tw-HK.md)
 
 ## ✨ 核心特色
 
-- **單一指令全互動總控台（免背指令）**：
+- **原生 PySide6 桌面工作台（`gitit app` / `gitit-app`，可選依賴 `gitit[app]`）**：
+  - **多根目錄 Portfolio 側邊欄**：支援 `categorized` / `flat` / `recursive` 自選掃描結構、自訂分類（新增／改名／排序）、不搬檔 Pin／改分類／隱藏覆寫（`~/.config/gitit/workspace.json`）、語意色彩狀態徽章，以及一鍵開啟 **VS Code / Terminal / Explorer**。
+  - **單專案 Git 工作台**：精準勾選暫存同步、Unified Diff 語法著色預覽、Untracked 檔案右鍵加入 `.gitignore`、17 種 Gitmoji Commit 即時驗證編寫器、Safe Pull / Push / Publish，以及可篩選的 History 與按需完整 Diff。
+  - **內建深／淺雙主題與聯邦接縫**：由單一 `ThemeTokens` 編譯 QSS，內建 `QLocalServer` 單一實例與 `focus` / `open_project` / `apply_theme` JSON IPC 及 `--self-test`。
+- **單一指令全互動 CLI 總控台（免背指令）**：
   - 只需要記住一個指令：**`gitit`**。
   - **在 Git 倉庫內**：自動偵測目前狀態並將最相關動作設為預設第一項（暫存提交變更、推送未同步提交、一鍵 Publish 至 GitHub 或查看提交紀錄），同時常駐 **查看紀錄 (Log)**、**設定與偏好管理 (Config)**，並在 Python 專案內自動解鎖 **📦 Python / `uv` 環境與套件管理**。
   - **在非 Git 倉庫內**：提供「📥 複製現有 GitHub 專案」、「✨ 建立全新專案（Python/`uv`、Zero-build 靜態網頁、React+Vite、空白 Git）」以及「⚙️ 設定與偏好管理」。
@@ -109,23 +113,34 @@ gitit config
 
 ## 🚀 安裝與部署指南
 
-本專案使用 [`uv`](https://docs.astral.sh/uv/) 管理環境與全域工具安裝。
+需求：**Python >= 3.13** 與 [`uv`](https://docs.astral.sh/uv/)。
 
 ### 1. 下載專案並同步開發環境
 
 ```bash
-git clone https://github.com/inastory/github-submit-tool.git
-cd github-submit-tool
+git clone https://github.com/ArKenDesuWah/git-it.git
+cd git-it
 uv sync --dev
 ```
 
-### 2. 全域安裝（日常使用）
+### 2. 啟動桌面版（`gitit[app]`）
 
 ```bash
-uv tool install . --force
+uv run gitit app
+# 無副作用環境自檢：
+uv run gitit app --self-test
 ```
 
-### 3. 開發者模式安裝（Editable Mode）
+### 3. 全域安裝（日常使用）
+
+```bash
+# 僅安裝輕量 CLI：
+uv tool install . --force
+# 安裝 CLI + PySide6 桌面版（`gitit app` 與 `gitit-app`）：
+uv tool install ".[app]" --force
+```
+
+### 4. 開發者模式安裝（Editable Mode）
 
 修改程式碼後免重新安裝、存檔即可直接測試全域 `gitit` 指令：
 

@@ -1,0 +1,267 @@
+"""End-to-end pytest-qt tests targeting public interfaces of DevManagerWindow and dialogs."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt
+
+from gitit.desktop.main_window import DevManagerWindow
+from gitit.desktop.settings_dialog import SettingsDialog
+from gitit.git_ops import GitClient
+from gitit.platform.launcher import LaunchResult
+from gitit.workspace import (
+    CategoryDef,
+    ProjectOverride,
+    RootScanMode,
+    WorkspaceConfig,
+    WorkspaceRoot,
+    normalize_project_key,
+)
+
+
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _create_sample_repo(repo: Path, *, dirty: bool = True) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "pyproject.toml").write_text("[tool.uv]\npackage = true\n", encoding="utf-8")
+    (repo / "hello.py").write_text("print('v1')\n", encoding="utf-8")
+    (repo / "other.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "🎉 init(init): initial commit")
+    if dirty:
+        (repo / "hello.py").write_text("print('v2')\n", encoding="utf-8")
+
+
+def test_workbench_loads_repo_diffs_unstages_commits_and_switches_theme(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "projects"
+    repo = ws_root / "tool-devops" / "demo-app"
+    _create_sample_repo(repo)
+    # Pre-stage other.py so we can verify unchecking a previously staged file unstages it
+    (repo / "other.py").write_text("x = 2\n", encoding="utf-8")
+    _git(repo, "add", "other.py")
+
+    launched: list[tuple[str, Path]] = []
+    cfg_path = tmp_path / "workspace.json"
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
+    )
+
+    window = DevManagerWindow(
+        config=cfg,
+        config_path=cfg_path,
+        editor_opener=lambda p, _t: launched.append(("editor", p)) or LaunchResult(ok=True),
+        terminal_opener=lambda p, _t: launched.append(("terminal", p)) or LaunchResult(ok=True),
+        explorer_opener=lambda p: launched.append(("explorer", p)) or LaunchResult(ok=True),
+    )
+    qtbot.addWidget(window)
+
+    qtbot.waitUntil(lambda: window.changes_view.file_list.count() == 2, timeout=4000)
+
+    # Uncheck pre-staged other.py and check hello.py instead
+    for idx in range(window.changes_view.file_list.count()):
+        item = window.changes_view.file_list.item(idx)
+        assert item is not None
+        if "other.py" in item.text():
+            item.setCheckState(Qt.CheckState.Unchecked)
+        elif "hello.py" in item.text():
+            item.setCheckState(Qt.CheckState.Checked)
+            window.changes_view.file_list.setCurrentRow(idx)
+
+    qtbot.waitUntil(
+        lambda: "+print('v2')" in window.changes_view.diff_viewer.toPlainText(),
+        timeout=4000,
+    )
+
+    # Live scope + description validation
+    window.changes_view.scope_input.setText("INVALID SPACE")
+    window.changes_view.desc_input.setText("")
+    assert window.changes_view.commit_btn.isEnabled() is False
+    assert window.changes_view.desc_status.property("status") == "invalid"
+
+    window.changes_view.scope_input.setText("core")
+    window.changes_view.desc_input.setText("update greeting")
+    assert window.changes_view.desc_status.property("status") == "valid"
+    assert window.changes_view.commit_btn.isEnabled() is True
+    assert window.changes_view.preview_label.text() == "✨ feat(core): update greeting"
+
+    # Commit only hello.py; other.py must have been unstaged and remain dirty in working tree
+    window.changes_view.commit_btn.click()
+    qtbot.waitUntil(lambda: len(window.active_changes) == 1, timeout=4000)
+    assert window.active_changes[0].path == "other.py"
+    assert window.active_changes[0].is_staged is False
+
+    qtbot.waitUntil(lambda: window.history_view.commit_list.count() == 2, timeout=4000)
+    qtbot.waitUntil(
+        lambda: "update greeting" in window.history_view.current_subject,
+        timeout=4000,
+    )
+    window.history_view.load_diff_btn.click()
+    qtbot.waitUntil(
+        lambda: "+print('v2')" in window.history_view.diff_viewer.toPlainText(),
+        timeout=4000,
+    )
+
+    # Quick open routes through public trigger
+    window.trigger_quick_open("editor")
+    assert launched == [("editor", repo)]
+
+    # Built-in theme toggle switches Dark -> Light
+    assert window.active_tokens.mode == "dark"
+    window.toggle_builtin_theme()
+    assert window.active_tokens.mode == "light"
+
+    # IPC apply_theme hot-loads an external theme pack
+    pack_dir = tmp_path / "custom-pack"
+    pack_dir.mkdir()
+    (pack_dir / "theme.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "id": "custom-pack",
+                "name": "Custom Pack",
+                "mode": "dark",
+                "tokens": {"bg_canvas": "#121018"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert window.handle_ipc_command({"command": "apply_theme", "pack_path": str(pack_dir)}) is True
+    assert window.active_tokens.id == "custom-pack"
+    assert window.active_tokens.bg_canvas == "#121018"
+
+    window.close()
+
+
+def test_switching_project_resets_composer_filters_and_handles_gitignore(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "projects"
+
+    zero_repo = ws_root / "cat" / "aaa-empty"
+    zero_repo.mkdir(parents=True)
+    _git(zero_repo, "init", "-b", "main")
+    (zero_repo / "README.md").write_text("# empty\n", encoding="utf-8")
+
+    existing = ws_root / "cat" / "bbb-existing"
+    _create_sample_repo(existing, dirty=True)
+    (existing / "scratch.tmp").write_text("temp\n", encoding="utf-8")
+
+    clean_repo = ws_root / "cat" / "ccc-clean"
+    _create_sample_repo(clean_repo, dirty=False)
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),),
+        project_overrides={normalize_project_key(clean_repo): ProjectOverride(pinned=True)},
+    )
+    window = DevManagerWindow(config=cfg, config_path=tmp_path / "workspace.json")
+    qtbot.addWidget(window)
+
+    # Select empty repo -> pre-fills init composer
+    assert window.select_project_by_path(zero_repo) is True
+    qtbot.waitUntil(lambda: window.changes_view.scope_input.text() == "init", timeout=4000)
+
+    # Switch to existing repo -> composer resets, only tracked hello.py auto-checked
+    assert window.select_project_by_path(existing) is True
+    qtbot.waitUntil(lambda: window.changes_view.file_list.count() == 2, timeout=4000)
+    assert window.changes_view.scope_input.text() == ""
+    assert window.changes_view.desc_input.text() == ""
+    assert window.changes_view.selected_paths() == ["hello.py"]
+
+    # Portfolio filter switching: Pinned shows only ccc-clean
+    window.portfolio_panel.set_filter("pinned")
+    assert window.portfolio_panel.tree.topLevelItemCount() == 1
+    assert window.portfolio_panel.tree.topLevelItem(0).childCount() == 1
+    window.portfolio_panel.set_filter("all")
+
+    # Ignoring scratch.tmp updates .gitignore and removes it from changes
+    window.ignore_pattern("scratch.tmp")
+    qtbot.waitUntil(
+        lambda: all(c.path != "scratch.tmp" for c in window.active_changes),
+        timeout=4000,
+    )
+    assert "scratch.tmp" in (existing / ".gitignore").read_text(encoding="utf-8")
+
+    window.close()
+
+
+def test_stale_generation_result_is_discarded_on_rapid_project_switch(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "projects"
+    slow_repo = ws_root / "cat" / "aaa-slow"
+    fast_repo = ws_root / "cat" / "bbb-fast"
+    _create_sample_repo(slow_repo, dirty=True)
+    _create_sample_repo(fast_repo, dirty=False)
+    (fast_repo / "fast_only.txt").write_text("fast\n", encoding="utf-8")
+
+    class SlowAwareGitClient(GitClient):
+        def get_changed_files(self):  # type: ignore[override]
+            if self.cwd.name == "aaa-slow":
+                time.sleep(0.25)
+            return super().get_changed_files()
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
+    )
+    window = DevManagerWindow(
+        config=cfg,
+        config_path=tmp_path / "workspace.json",
+        git_factory=SlowAwareGitClient,
+    )
+    qtbot.addWidget(window)
+
+    # Trigger slow repo load, then immediately switch to fast repo before slow completes
+    assert window.select_project_by_path(slow_repo) is True
+    assert window.select_project_by_path(fast_repo) is True
+
+    qtbot.waitUntil(
+        lambda: any(c.path == "fast_only.txt" for c in window.active_changes),
+        timeout=4000,
+    )
+    # Wait past slow_repo's delay and assert stale result did NOT overwrite fast_repo's changes
+    qtbot.wait(400)
+    assert [c.path for c in window.active_changes] == ["fast_only.txt"]
+
+    window.close()
+
+
+def test_settings_dialog_renames_category_and_migrates_overrides(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    proj_key = normalize_project_key(tmp_path / "demo")
+    cfg = WorkspaceConfig(
+        categories=(CategoryDef(id="OldCat", label="OldCat", order=0),),
+        project_overrides={proj_key: ProjectOverride(category="OldCat", pinned=True)},
+    )
+    dlg = SettingsDialog(cfg)
+    qtbot.addWidget(dlg)
+
+    assert dlg.rename_category(0, "NewCat") is True
+    updated = dlg.result_config()
+    assert [c.label for c in updated.categories] == ["NewCat"]
+    assert updated.project_overrides[proj_key].category == "NewCat"
+    assert updated.project_overrides[proj_key].pinned is True

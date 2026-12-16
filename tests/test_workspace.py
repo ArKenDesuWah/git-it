@@ -1,0 +1,193 @@
+"""Tests for flexible portfolio discovery, stack detection, and workspace.json persistence."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from gitit.workspace import (
+    AppearanceConfig,
+    CategoryDef,
+    ProjectOverride,
+    RootScanMode,
+    ToolsConfig,
+    WorkspaceConfig,
+    WorkspaceRoot,
+    detect_stack_tags,
+    discover_workspace,
+    list_effective_categories,
+    load_workspace_config,
+    normalize_project_key,
+    save_workspace_config,
+)
+
+
+def _mk_git(path: Path) -> None:
+    (path / ".git").mkdir(parents=True, exist_ok=True)
+
+
+def test_discover_categorized_ignores_dot_underscore_and_portable_tools(tmp_path: Path) -> None:
+    # Real categorized projects
+    gitit_dir = tmp_path / "tool-devops" / "gitit"
+    _mk_git(gitit_dir)
+    (gitit_dir / "pyproject.toml").write_text("[tool.uv]\npackage = true\n", encoding="utf-8")
+
+    spotlight_dir = tmp_path / "life-hololive" / "spotlight"
+    _mk_git(spotlight_dir)
+    (spotlight_dir / "manifest.json").write_text('{"manifest_version": 3}', encoding="utf-8")
+    (spotlight_dir / "package.json").write_text(
+        '{"dependencies": {"react": "^19"}, "devDependencies": {"vite": "^6"}}',
+        encoding="utf-8",
+    )
+
+    # Portable tool without any project marker -> must be ignored
+    portable = tmp_path / "tool-media" / "ffmpeg"
+    portable.mkdir(parents=True)
+    (portable / "ffmpeg.exe").write_bytes(b"MZ")
+
+    # Dot and underscore folders -> must be ignored by default
+    archived = tmp_path / ".archived" / "old-repo"
+    _mk_git(archived)
+    knowledge = tmp_path / "_knowledge" / "notes"
+    _mk_git(knowledge)
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(tmp_path), mode=RootScanMode.CATEGORIZED),)
+    )
+    res = discover_workspace(cfg)
+
+    assert not res.warnings
+    by_name = {p.name: p for p in res.projects}
+    assert set(by_name) == {"gitit", "spotlight"}
+    assert by_name["gitit"].category == "tool-devops"
+    assert by_name["gitit"].stack_tags == ("Python/uv",)
+    assert by_name["spotlight"].category == "life-hololive"
+    assert by_name["spotlight"].stack_tags == ("Chrome Ext", "React/Vite")
+
+
+def test_discover_flat_and_recursive_stop_at_project_marker(tmp_path: Path) -> None:
+    flat_root = tmp_path / "flat_ws"
+    app_a = flat_root / "alpha"
+    _mk_git(app_a)
+    (app_a / "index.html").write_text("<h1>hi</h1>", encoding="utf-8")
+
+    rec_root = tmp_path / "rec_ws"
+    outer = rec_root / "team" / "mono"
+    _mk_git(outer)
+    nested = outer / "subpkg"
+    (nested / "pyproject.toml").parent.mkdir(parents=True)
+    (nested / "pyproject.toml").write_text("[project]\nname='sub'\n", encoding="utf-8")
+
+    deep = rec_root / "group" / "sub" / "rust-cli"
+    deep.mkdir(parents=True)
+    (deep / "Cargo.toml").write_text("[package]\nname='r'\n", encoding="utf-8")
+
+    cfg = WorkspaceConfig(
+        roots=(
+            WorkspaceRoot(
+                id="flat",
+                path=str(flat_root),
+                mode=RootScanMode.FLAT,
+                default_category="FlatApps",
+            ),
+            WorkspaceRoot(
+                id="rec",
+                path=str(rec_root),
+                mode=RootScanMode.RECURSIVE,
+                max_depth=4,
+            ),
+        )
+    )
+    res = discover_workspace(cfg)
+    by_name = {p.name: p for p in res.projects}
+    assert set(by_name) == {"alpha", "mono", "rust-cli"}
+    assert by_name["alpha"].category == "FlatApps"
+    assert by_name["alpha"].stack_tags == ("Web",)
+    assert by_name["mono"].category == "team"
+    assert by_name["rust-cli"].stack_tags == ("Rust",)
+    # Subpackage inside `mono` was NOT double-counted
+    assert "subpkg" not in by_name
+
+
+def test_user_category_override_pin_hide_and_manual_project(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    p1 = root / "cat-a" / "proj-one"
+    p2 = root / "cat-a" / "proj-two"
+    external = tmp_path / "outside" / "manual-proj"
+    _mk_git(p1)
+    _mk_git(p2)
+    _mk_git(external)
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(root), mode=RootScanMode.CATEGORIZED),),
+        categories=(
+            CategoryDef(id="Favorites", label="Favorites", order=0),
+            CategoryDef(id="cat-a", label="cat-a", order=1),
+        ),
+        manual_projects=(str(external),),
+        project_overrides={
+            normalize_project_key(p1): ProjectOverride(category="Favorites", pinned=True),
+            normalize_project_key(p2): ProjectOverride(hidden=True),
+        },
+    )
+
+    res = discover_workspace(cfg)
+    names = [p.name for p in res.projects]
+    assert names == ["proj-one", "manual-proj"]
+    assert res.projects[0].pinned is True
+    assert res.projects[0].category == "Favorites"
+    assert res.projects[0].detected_category == "cat-a"
+    # Disk folder was never moved
+    assert p1.is_dir()
+
+    cats = list_effective_categories(cfg, res.projects)
+    assert [c.label for c in cats[:2]] == ["Favorites", "cat-a"]
+
+    # include_hidden reveals p2
+    all_res = discover_workspace(cfg, include_hidden=True)
+    assert {p.name for p in all_res.projects} == {"proj-one", "proj-two", "manual-proj"}
+
+
+def test_workspace_config_roundtrip_and_corrupt_fallback(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "workspace.json"
+    original = WorkspaceConfig(
+        roots=(
+            WorkspaceRoot(
+                id="r1",
+                path=str(tmp_path),
+                mode=RootScanMode.RECURSIVE,
+                max_depth=3,
+                default_category="Custom",
+            ),
+        ),
+        categories=(CategoryDef(id="Custom", label="Custom", order=0),),
+        manual_projects=(str(tmp_path / "manual"),),
+        project_overrides={
+            normalize_project_key(tmp_path / "demo"): ProjectOverride(
+                category="Custom", pinned=True, hidden=False
+            )
+        },
+        tools=ToolsConfig(editor_command=("code", "{path}")),
+        appearance=AppearanceConfig(
+            active_theme_id="workbench-light",
+            external_theme_pack_path=None,
+            refresh_on_focus=False,
+        ),
+    )
+
+    save_workspace_config(original, cfg_path)
+    loaded, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    assert loaded == original
+
+    # Corrupt JSON degrades gracefully
+    cfg_path.write_text("{not valid json", encoding="utf-8")
+    fallback, warn2 = load_workspace_config(cfg_path)
+    assert warn2 is not None
+    assert fallback == WorkspaceConfig()
+
+
+def test_detect_stack_tags_handles_invalid_json_gracefully(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text("{broken", encoding="utf-8")
+    (tmp_path / "manifest.json").write_text(json.dumps({"not_mv": True}), encoding="utf-8")
+    assert detect_stack_tags(tmp_path) == ("Node",)

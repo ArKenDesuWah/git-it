@@ -1,0 +1,600 @@
+"""Flexible workspace portfolio discovery, stack detection, and JSON persistence."""
+
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import json
+import os
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+WORKSPACE_SCHEMA_VERSION = 1
+DEFAULT_CATEGORY = "General"
+DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
+    ".*",
+    "_*",
+    ".venv",
+    "node_modules",
+    "__pycache__",
+    "dist",
+    "build",
+    "target",
+)
+DEFAULT_PROJECT_MARKERS: tuple[str, ...] = (
+    ".git",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+)
+DEFAULT_EDITOR_COMMAND: tuple[str, ...] = ("code", "{path}")
+DEFAULT_TERMINAL_COMMAND: tuple[str, ...] = ("wt", "-d", "{path}")
+DEFAULT_TERMINAL_FALLBACK: tuple[str, ...] = ("pwsh", "-NoExit", "-WorkingDirectory", "{path}")
+
+
+class RootScanMode(StrEnum):
+    """Folder structure strategy for scanning a workspace root directory."""
+
+    CATEGORIZED = "categorized"
+    FLAT = "flat"
+    RECURSIVE = "recursive"
+
+
+@dataclass(frozen=True)
+class WorkspaceRoot:
+    """Single configured directory root to scan for projects."""
+
+    id: str
+    path: str
+    mode: RootScanMode = RootScanMode.CATEGORIZED
+    max_depth: int = 2
+    default_category: str = DEFAULT_CATEGORY
+    exclude_patterns: tuple[str, ...] = DEFAULT_EXCLUDE_PATTERNS
+    project_markers: tuple[str, ...] = DEFAULT_PROJECT_MARKERS
+
+
+@dataclass(frozen=True)
+class CategoryDef:
+    """User-defined category metadata and display order."""
+
+    id: str
+    label: str
+    order: int = 0
+
+
+@dataclass(frozen=True)
+class ProjectOverride:
+    """Non-destructive per-project UI overrides (never moves files on disk)."""
+
+    category: str | None = None
+    pinned: bool = False
+    hidden: bool = False
+
+
+@dataclass(frozen=True)
+class ToolsConfig:
+    """Configurable Quick Open command templates (always executed as list args)."""
+
+    editor_command: tuple[str, ...] = DEFAULT_EDITOR_COMMAND
+    terminal_command: tuple[str, ...] = DEFAULT_TERMINAL_COMMAND
+    terminal_fallback: tuple[str, ...] = DEFAULT_TERMINAL_FALLBACK
+
+
+@dataclass(frozen=True)
+class AppearanceConfig:
+    """Theme and refresh behavior settings."""
+
+    active_theme_id: str = "workbench-dark"
+    external_theme_pack_path: str | None = None
+    refresh_on_focus: bool = True
+
+
+@dataclass(frozen=True)
+class UiState:
+    """Non-critical persisted UI convenience state."""
+
+    last_selected_project: str | None = None
+    collapsed_categories: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkspaceConfig:
+    """Complete GUI-persisted workspace and appearance configuration."""
+
+    roots: tuple[WorkspaceRoot, ...] = ()
+    categories: tuple[CategoryDef, ...] = ()
+    manual_projects: tuple[str, ...] = ()
+    project_overrides: dict[str, ProjectOverride] = field(default_factory=dict)
+    tools: ToolsConfig = field(default_factory=ToolsConfig)
+    appearance: AppearanceConfig = field(default_factory=AppearanceConfig)
+    ui_state: UiState = field(default_factory=UiState)
+
+
+@dataclass(frozen=True)
+class ProjectEntry:
+    """Resolved project discovered from a root or added manually."""
+
+    path: Path
+    name: str
+    category: str
+    detected_category: str
+    stack_tags: tuple[str, ...]
+    pinned: bool = False
+    hidden: bool = False
+    is_manual: bool = False
+    root_id: str | None = None
+
+    @property
+    def key(self) -> str:
+        return normalize_project_key(self.path)
+
+
+@dataclass(frozen=True)
+class WorkspaceScanResult:
+    """Outcome of discovering all projects across configured roots."""
+
+    projects: tuple[ProjectEntry, ...]
+    warnings: tuple[str, ...] = ()
+
+
+def get_workspace_config_path(home: Path | None = None) -> Path:
+    """Return the canonical path for GUI-managed workspace settings."""
+    base_home = home if home is not None else Path.home()
+    return base_home / ".config" / "gitit" / "workspace.json"
+
+
+def normalize_project_key(path: Path | str) -> str:
+    """Return a canonical, stable string key for a project directory path."""
+    raw = Path(path).expanduser()
+    try:
+        resolved = raw.resolve()
+    except OSError:
+        resolved = raw
+    text = resolved.as_posix()
+    if os.name == "nt":
+        return text.lower()
+    return text
+
+
+def _is_excluded(name: str, patterns: Sequence[str]) -> bool:
+    return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
+
+
+def _has_project_marker(directory: Path, markers: Sequence[str]) -> bool:
+    for marker in markers:
+        try:
+            if (directory / marker).exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _safe_subdirs(directory: Path) -> list[Path]:
+    try:
+        children = [child for child in directory.iterdir() if child.is_dir()]
+    except OSError:
+        return []
+    return sorted(children, key=lambda p: p.name.casefold())
+
+
+def detect_stack_tags(project_dir: Path) -> tuple[str, ...]:
+    """Detect high-signal technology stack tags using filesystem markers only."""
+    tags: list[str] = []
+
+    pyproject = project_dir / "pyproject.toml"
+    uv_lock = project_dir / "uv.lock"
+    if pyproject.is_file():
+        tags.append("Python/uv" if uv_lock.is_file() or _pyproject_uses_uv(pyproject) else "Python")
+
+    manifest = project_dir / "manifest.json"
+    if manifest.is_file() and _is_chrome_extension_manifest(manifest):
+        tags.append("Chrome Ext")
+
+    package_json = project_dir / "package.json"
+    if package_json.is_file():
+        tags.append(_detect_js_stack(package_json))
+    elif (project_dir / "index.html").is_file() and "Chrome Ext" not in tags:
+        tags.append("Web")
+
+    if (project_dir / "Cargo.toml").is_file():
+        tags.append("Rust")
+    if (project_dir / "go.mod").is_file():
+        tags.append("Go")
+
+    if not tags and (project_dir / ".git").exists():
+        tags.append("Git")
+
+    return tuple(tags)
+
+
+def _pyproject_uses_uv(pyproject: Path) -> bool:
+    try:
+        text = pyproject.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "[tool.uv]" in text or "uv_build" in text
+
+
+def _is_chrome_extension_manifest(manifest: Path) -> bool:
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and isinstance(data.get("manifest_version"), int)
+
+
+def _detect_js_stack(package_json: Path) -> str:
+    try:
+        data = json.loads(package_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "Node"
+    if not isinstance(data, dict):
+        return "Node"
+    deps: set[str] = set()
+    for section in ("dependencies", "devDependencies"):
+        raw = data.get(section)
+        if isinstance(raw, dict):
+            deps.update(str(k).lower() for k in raw)
+    if "react" in deps and "vite" in deps:
+        return "React/Vite"
+    if "vite" in deps:
+        return "Vite"
+    return "Node"
+
+
+def _scan_root(root: WorkspaceRoot) -> tuple[list[tuple[Path, str]], list[str]]:
+    """Return discovered `(project_path, detected_category)` pairs and warnings."""
+    root_path = Path(root.path).expanduser()
+    if not root_path.is_dir():
+        return [], [f"工作區根目錄不存在或無法讀取：{root.path}"]
+
+    found: list[tuple[Path, str]] = []
+    markers = root.project_markers or DEFAULT_PROJECT_MARKERS
+    excludes = root.exclude_patterns
+
+    if root.mode == RootScanMode.FLAT:
+        for child in _safe_subdirs(root_path):
+            if _is_excluded(child.name, excludes):
+                continue
+            if _has_project_marker(child, markers):
+                found.append((child, root.default_category or DEFAULT_CATEGORY))
+        return found, []
+
+    if root.mode == RootScanMode.CATEGORIZED:
+        for cat_dir in _safe_subdirs(root_path):
+            if _is_excluded(cat_dir.name, excludes):
+                continue
+            if _has_project_marker(cat_dir, markers):
+                found.append((cat_dir, root.default_category or DEFAULT_CATEGORY))
+                continue
+            for proj_dir in _safe_subdirs(cat_dir):
+                if _is_excluded(proj_dir.name, excludes):
+                    continue
+                if _has_project_marker(proj_dir, markers):
+                    found.append((proj_dir, cat_dir.name))
+        return found, []
+
+    # RootScanMode.RECURSIVE
+    max_depth = max(1, min(root.max_depth, 8))
+
+    def _walk(current: Path, depth: int, top_group: str | None) -> None:
+        if depth > max_depth:
+            return
+        for child in _safe_subdirs(current):
+            if _is_excluded(child.name, excludes):
+                continue
+            if _has_project_marker(child, markers):
+                category = top_group or root.default_category or DEFAULT_CATEGORY
+                found.append((child, category))
+                # Stop descending once a project root is matched
+                continue
+            if depth < max_depth:
+                next_group = top_group if top_group is not None else child.name
+                _walk(child, depth + 1, next_group)
+
+    _walk(root_path, 1, None)
+    return found, []
+
+
+def list_effective_categories(
+    config: WorkspaceConfig,
+    projects: Sequence[ProjectEntry],
+) -> list[CategoryDef]:
+    """Combine configured category definitions with any dynamically discovered ones."""
+    ordered = sorted(config.categories, key=lambda c: (c.order, c.label.casefold()))
+    seen = {cat.label for cat in ordered}
+    result = list(ordered)
+    next_order = (max((c.order for c in ordered), default=-1)) + 1
+
+    extra_labels = sorted(
+        {proj.category for proj in projects if proj.category and proj.category not in seen},
+        key=str.casefold,
+    )
+    for label in extra_labels:
+        result.append(CategoryDef(id=label, label=label, order=next_order))
+        next_order += 1
+    return result
+
+
+def discover_workspace(
+    config: WorkspaceConfig,
+    *,
+    include_hidden: bool = False,
+) -> WorkspaceScanResult:
+    """Scan all configured roots + manual projects and apply user overrides."""
+    discovered: dict[str, ProjectEntry] = {}
+    warnings: list[str] = []
+
+    for root in config.roots:
+        items, root_warnings = _scan_root(root)
+        warnings.extend(root_warnings)
+        for proj_path, detected_cat in items:
+            key = normalize_project_key(proj_path)
+            if key in discovered:
+                continue
+            override = config.project_overrides.get(key, ProjectOverride())
+            category = override.category or detected_cat or DEFAULT_CATEGORY
+            discovered[key] = ProjectEntry(
+                path=proj_path,
+                name=proj_path.name,
+                category=category,
+                detected_category=detected_cat,
+                stack_tags=detect_stack_tags(proj_path),
+                pinned=override.pinned,
+                hidden=override.hidden,
+                is_manual=False,
+                root_id=root.id,
+            )
+
+    for manual_raw in config.manual_projects:
+        manual_path = Path(manual_raw).expanduser()
+        if not manual_path.is_dir():
+            warnings.append(f"手動加入的專案目錄不存在：{manual_raw}")
+            continue
+        key = normalize_project_key(manual_path)
+        override = config.project_overrides.get(key, ProjectOverride())
+        if key in discovered:
+            existing = discovered[key]
+            discovered[key] = replace(existing, is_manual=True)
+            continue
+        category = override.category or DEFAULT_CATEGORY
+        discovered[key] = ProjectEntry(
+            path=manual_path,
+            name=manual_path.name,
+            category=category,
+            detected_category=DEFAULT_CATEGORY,
+            stack_tags=detect_stack_tags(manual_path),
+            pinned=override.pinned,
+            hidden=override.hidden,
+            is_manual=True,
+            root_id=None,
+        )
+
+    entries = [entry for entry in discovered.values() if include_hidden or not entry.hidden]
+    cat_rank = {
+        cat.label: idx
+        for idx, cat in enumerate(
+            sorted(config.categories, key=lambda c: (c.order, c.label.casefold()))
+        )
+    }
+
+    entries.sort(
+        key=lambda e: (
+            0 if e.pinned else 1,
+            cat_rank.get(e.category, 10_000),
+            e.category.casefold(),
+            e.name.casefold(),
+        )
+    )
+    return WorkspaceScanResult(projects=tuple(entries), warnings=tuple(warnings))
+
+
+def _str_tuple(raw: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(raw, list):
+        items = tuple(str(item).strip() for item in raw if str(item).strip())
+        if items:
+            return items
+    return fallback
+
+
+def _str_list_allow_empty(raw: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(raw, list):
+        return tuple(str(item).strip() for item in raw if str(item).strip())
+    return fallback
+
+
+def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
+    """Deserialize a WorkspaceConfig from parsed JSON dictionary with safe fallbacks."""
+    roots: list[WorkspaceRoot] = []
+    raw_roots = data.get("roots")
+    if isinstance(raw_roots, list):
+        for idx, item in enumerate(raw_roots):
+            if not isinstance(item, dict):
+                continue
+            path_val = str(item.get("path", "")).strip()
+            if not path_val:
+                continue
+            mode_raw = str(item.get("mode", RootScanMode.CATEGORIZED.value)).strip().lower()
+            try:
+                mode = RootScanMode(mode_raw)
+            except ValueError:
+                mode = RootScanMode.CATEGORIZED
+            raw_depth = item.get("maxDepth", 2)
+            max_depth = raw_depth if isinstance(raw_depth, int) and raw_depth >= 1 else 2
+            roots.append(
+                WorkspaceRoot(
+                    id=str(item.get("id") or f"root-{idx + 1}"),
+                    path=path_val,
+                    mode=mode,
+                    max_depth=max_depth,
+                    default_category=str(item.get("defaultCategory") or DEFAULT_CATEGORY).strip()
+                    or DEFAULT_CATEGORY,
+                    exclude_patterns=_str_list_allow_empty(
+                        item.get("excludePatterns"), DEFAULT_EXCLUDE_PATTERNS
+                    ),
+                    project_markers=_str_tuple(item.get("projectMarkers"), DEFAULT_PROJECT_MARKERS),
+                )
+            )
+
+    categories: list[CategoryDef] = []
+    raw_cats = data.get("categories")
+    if isinstance(raw_cats, list):
+        for idx, item in enumerate(raw_cats):
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label", "")).strip()
+            if not label:
+                continue
+            cat_id = str(item.get("id") or label).strip() or label
+            order = item.get("order") if isinstance(item.get("order"), int) else idx
+            categories.append(CategoryDef(id=cat_id, label=label, order=order))
+
+    manual_projects = _str_list_allow_empty(data.get("manualProjects"), ())
+
+    overrides: dict[str, ProjectOverride] = {}
+    raw_overrides = data.get("projectOverrides")
+    if isinstance(raw_overrides, dict):
+        for raw_key, item in raw_overrides.items():
+            if not isinstance(item, dict):
+                continue
+            key = normalize_project_key(str(raw_key))
+            cat_val = item.get("category")
+            clean_cat = (
+                str(cat_val).strip() if isinstance(cat_val, str) and cat_val.strip() else None
+            )
+            overrides[key] = ProjectOverride(
+                category=clean_cat,
+                pinned=bool(item.get("pinned", False)),
+                hidden=bool(item.get("hidden", False)),
+            )
+
+    raw_tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
+    tools = ToolsConfig(
+        editor_command=_str_tuple(raw_tools.get("editorCommand"), DEFAULT_EDITOR_COMMAND),
+        terminal_command=_str_tuple(raw_tools.get("terminalCommand"), DEFAULT_TERMINAL_COMMAND),
+        terminal_fallback=_str_tuple(raw_tools.get("terminalFallback"), DEFAULT_TERMINAL_FALLBACK),
+    )
+
+    raw_app = data.get("appearance") if isinstance(data.get("appearance"), dict) else {}
+    ext_pack = raw_app.get("externalThemePackPath")
+    clean_pack = str(ext_pack).strip() if isinstance(ext_pack, str) and ext_pack.strip() else None
+    appearance = AppearanceConfig(
+        active_theme_id=str(raw_app.get("activeThemeId") or "workbench-dark").strip()
+        or "workbench-dark",
+        external_theme_pack_path=clean_pack,
+        refresh_on_focus=bool(raw_app.get("refreshOnFocus", True)),
+    )
+
+    raw_ui = data.get("uiState") if isinstance(data.get("uiState"), dict) else {}
+    last_sel = raw_ui.get("lastSelectedProject")
+    clean_last = str(last_sel).strip() if isinstance(last_sel, str) and last_sel.strip() else None
+    ui_state = UiState(
+        last_selected_project=clean_last,
+        collapsed_categories=_str_list_allow_empty(raw_ui.get("collapsedCategories"), ()),
+    )
+
+    return WorkspaceConfig(
+        roots=tuple(roots),
+        categories=tuple(categories),
+        manual_projects=manual_projects,
+        project_overrides=overrides,
+        tools=tools,
+        appearance=appearance,
+        ui_state=ui_state,
+    )
+
+
+def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
+    """Serialize WorkspaceConfig into the versioned workspace.json structure."""
+    return {
+        "schemaVersion": WORKSPACE_SCHEMA_VERSION,
+        "roots": [
+            {
+                "id": root.id,
+                "path": root.path,
+                "mode": root.mode.value,
+                "maxDepth": root.max_depth,
+                "defaultCategory": root.default_category,
+                "excludePatterns": list(root.exclude_patterns),
+                "projectMarkers": list(root.project_markers),
+            }
+            for root in config.roots
+        ],
+        "categories": [
+            {"id": cat.id, "label": cat.label, "order": cat.order} for cat in config.categories
+        ],
+        "manualProjects": list(config.manual_projects),
+        "projectOverrides": {
+            key: {
+                "category": ov.category,
+                "pinned": ov.pinned,
+                "hidden": ov.hidden,
+            }
+            for key, ov in sorted(config.project_overrides.items())
+        },
+        "tools": {
+            "editorCommand": list(config.tools.editor_command),
+            "terminalCommand": list(config.tools.terminal_command),
+            "terminalFallback": list(config.tools.terminal_fallback),
+        },
+        "appearance": {
+            "activeThemeId": config.appearance.active_theme_id,
+            "externalThemePackPath": config.appearance.external_theme_pack_path,
+            "refreshOnFocus": config.appearance.refresh_on_focus,
+        },
+        "uiState": {
+            "lastSelectedProject": config.ui_state.last_selected_project,
+            "collapsedCategories": list(config.ui_state.collapsed_categories),
+        },
+    }
+
+
+def load_workspace_config(
+    path: Path | None = None,
+    *,
+    home: Path | None = None,
+) -> tuple[WorkspaceConfig, str | None]:
+    """Load `~/.config/gitit/workspace.json`, degrading safely on missing or corrupt files."""
+    target = path if path is not None else get_workspace_config_path(home)
+    if not target.is_file():
+        return WorkspaceConfig(), None
+
+    try:
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return WorkspaceConfig(), f"無法讀取 {target}（已套用預設值）：{exc}"
+
+    if not isinstance(parsed, dict):
+        return WorkspaceConfig(), f"{target} 格式無效（已套用預設值）。"
+
+    return workspace_config_from_dict(parsed), None
+
+
+def save_workspace_config(
+    config: WorkspaceConfig,
+    path: Path | None = None,
+    *,
+    home: Path | None = None,
+) -> Path:
+    """Persist WorkspaceConfig atomically via temp file + `os.replace`."""
+    target = path if path is not None else get_workspace_config_path(home)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(workspace_config_to_dict(config), ensure_ascii=False, indent=2) + "\n"
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".workspace-", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target

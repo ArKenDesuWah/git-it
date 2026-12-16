@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from gitit.git_ops import GitCommandError
+from gitit.git_ops import GitCommandError, subprocess_no_window_kwargs
 
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
@@ -92,6 +92,7 @@ class UvClient:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **subprocess_no_window_kwargs(),
             )
         except FileNotFoundError as exc:
             raise GitCommandError("系統找不到 `uv` 指令，請先安裝 uv。") from exc

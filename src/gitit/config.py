@@ -67,6 +67,15 @@ def get_global_prefs_path(home: Path | None = None) -> Path:
     return base_home / ".config" / "gitit" / "config.toml"
 
 
+def mask_secret(value: str | None) -> str:
+    """Return a display-safe masked representation of a secret or token."""
+    if not value:
+        return "未設定"
+    if len(value) <= 4:
+        return "****"
+    return f"{value[:4]}****"
+
+
 def _clean_value(raw: str | None) -> str | None:
     if raw is None:
         return None

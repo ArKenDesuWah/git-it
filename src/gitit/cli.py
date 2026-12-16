@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from gitit import __version__
 from gitit.config import load_config
@@ -90,6 +91,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="以純文字列表輸出，不進入互動選單",
     )
 
+    app_parser = subparsers.add_parser(
+        "app",
+        help="啟動 Master Dev Manager 桌面應用程式（需安裝 PySide6）",
+    )
+    app_parser.add_argument(
+        "--project",
+        type=Path,
+        default=None,
+        help="啟動後直接定位到指定專案資料夾",
+    )
+    app_parser.add_argument(
+        "--theme-pack",
+        type=Path,
+        default=None,
+        help="套用指定本機 Theme Pack 目錄（含 theme.json）",
+    )
+    app_parser.add_argument(
+        "--self-test",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="REPORT_FILE",
+        help="執行無副作用桌面環境自檢並退出",
+    )
+
     return parser
 
 
@@ -101,6 +127,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     ui = QuestionaryUI()
 
     try:
+        if args.command == "app":
+            try:
+                from gitit.desktop.entry import run_desktop_options
+
+                return run_desktop_options(
+                    project=args.project,
+                    theme_pack=args.theme_pack,
+                    self_test=args.self_test,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name and exc.name.startswith("PySide6"):
+                    ui.error(
+                        "尚未安裝桌面版依賴 PySide6。請執行 `uv sync --extra app` 或 "
+                        "`uv pip install 'gitit[app]'` 後再啟動 `gitit app`。"
+                    )
+                    return 1
+                raise
+
         if args.command == "config":
             return run_config_workflow(ui=ui, config=load_config(), init_only=bool(args.init))
 

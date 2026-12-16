@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from gitit.commit_rules import matches_commit_type
+
+
+def subprocess_no_window_kwargs() -> dict[str, Any]:
+    """Return Windows `CREATE_NO_WINDOW` flag so GUI launches never flash console windows."""
+    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
 
 _UNIT_SEP = "\x1f"
 _RECORD_SEP = "\x1e"
@@ -111,6 +121,32 @@ class CommitDetail:
     stat: str
 
 
+@dataclass(frozen=True)
+class RepoSummary:
+    """Compact repository snapshot used by Portfolio badges and Workbench header."""
+
+    is_repo: bool
+    has_commits: bool = False
+    branch: str = ""
+    has_remote: bool = False
+    upstream: str | None = None
+    ahead: int = 0
+    behind: int = 0
+    changed_count: int = 0
+    staged_count: int = 0
+
+
+@dataclass(frozen=True)
+class FileDiffPreview:
+    """Unified diff or safe preview text for a working-tree file."""
+
+    path: str
+    content: str
+    is_binary: bool = False
+    is_truncated: bool = False
+    is_untracked: bool = False
+
+
 def parse_porcelain_z(raw: str) -> list[ChangedFile]:
     """Parse NUL-delimited output from `git status --porcelain=v1 -z -uall`."""
     if not raw:
@@ -132,10 +168,9 @@ def parse_porcelain_z(raw: str) -> list[ChangedFile]:
         path = token[3:]
         orig_path: str | None = None
 
-        if index_status in ("R", "C") or worktree_status in ("R", "C"):
-            if idx < total:
-                orig_path = tokens[idx]
-                idx += 1
+        if (index_status in ("R", "C") or worktree_status in ("R", "C")) and idx < total:
+            orig_path = tokens[idx]
+            idx += 1
 
         entries.append(
             ChangedFile(
@@ -163,14 +198,21 @@ class GitClient:
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         target_cwd = cwd if cwd is not None else self.cwd
-        result = subprocess.run(
-            list(cmd),
-            cwd=target_cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        try:
+            result = subprocess.run(
+                list(cmd),
+                cwd=target_cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **subprocess_no_window_kwargs(),
+            )
+        except FileNotFoundError as exc:
+            raise GitCommandError(
+                "系統找不到 `git` 指令，請先安裝 Git 並確認已加入 PATH。",
+                cmd=cmd,
+            ) from exc
         if check and result.returncode != 0:
             detail = (result.stderr or result.stdout or "未知錯誤").strip()
             raise GitCommandError(
@@ -243,13 +285,6 @@ class GitClient:
 
         if to_stage:
             self._run(["git", "add", "--", *to_stage])
-
-    def reset_staging(self) -> None:
-        """Unstage all currently staged changes safely without touching working files."""
-        if self.has_commits():
-            self._run(["git", "reset"])
-        else:
-            self._run(["git", "rm", "--cached", "-r", "."], check=False)
 
     def commit(self, message: str) -> str:
         result = self._run(["git", "commit", "-m", message])
@@ -327,18 +362,6 @@ class GitClient:
         target_dir.mkdir(parents=True, exist_ok=True)
         self._run(["git", "clone", clone_url, "."], cwd=target_dir)
 
-    def init_repository(self, target_dir: Path) -> None:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        self._run(["git", "init"], cwd=target_dir)
-
-    def init_uv_project(self, target_dir: Path, *, create_venv: bool = False) -> None:
-        self._run(["uv", "init", str(target_dir)])
-        if create_venv:
-            self.create_uv_venv(target_dir)
-
-    def create_uv_venv(self, target_dir: Path) -> None:
-        self._run(["uv", "venv"], cwd=target_dir)
-
     def get_commit_log(
         self,
         *,
@@ -371,8 +394,7 @@ class GitClient:
             cmd.extend(["--fixed-strings", "--regexp-ignore-case"])
             if len(grep_terms) > 1:
                 cmd.append("--all-match")
-            for term in grep_terms:
-                cmd.append(f"--grep={term}")
+            cmd.extend(f"--grep={term}" for term in grep_terms)
 
         if not clean_type:
             cmd.append(f"-n{limit}")
@@ -429,3 +451,182 @@ class GitClient:
         """Return the unified patch diff for a single commit."""
         res = self._run(["git", "show", "--format=", "--patch", commit_hash])
         return res.stdout.strip()
+
+    def get_ahead_behind(self) -> tuple[int, int]:
+        """Return `(ahead, behind)` commit counts relative to tracking upstream."""
+        if not self.has_commits():
+            return (0, 0)
+        upstream = self.get_upstream_branch()
+        if not upstream:
+            return (0, 0)
+        res = self._run(
+            ["git", "rev-list", "--left-right", "--count", f"{upstream}...HEAD"],
+            check=False,
+        )
+        if res.returncode != 0:
+            return (0, 0)
+        parts = res.stdout.strip().split()
+        if len(parts) != 2:
+            return (0, 0)
+        try:
+            behind = int(parts[0])
+            ahead = int(parts[1])
+        except ValueError:
+            return (0, 0)
+        return (ahead, behind)
+
+    def get_repo_summary(self) -> RepoSummary:
+        """Return a compact Git status snapshot for Portfolio cards and headers."""
+        if not self.is_repository():
+            return RepoSummary(is_repo=False)
+
+        has_commits = self.has_commits()
+        branch = self.get_current_branch()
+        has_remote = self.has_remote("origin")
+        upstream = self.get_upstream_branch() if has_commits else None
+        ahead, behind = self.get_ahead_behind() if upstream else (0, 0)
+        changed = self.get_changed_files()
+        staged_count = sum(1 for item in changed if item.is_staged)
+        return RepoSummary(
+            is_repo=True,
+            has_commits=has_commits,
+            branch=branch,
+            has_remote=has_remote,
+            upstream=upstream,
+            ahead=ahead,
+            behind=behind,
+            changed_count=len(changed),
+            staged_count=staged_count,
+        )
+
+    def get_file_diff(
+        self,
+        changed: ChangedFile,
+        *,
+        max_bytes: int = 256_000,
+    ) -> FileDiffPreview:
+        """Return unified diff for a tracked file or safe diff-formatted preview for untracked."""
+        if changed.is_untracked:
+            return self._preview_untracked_file(changed.path, max_bytes=max_bytes)
+
+        sections: list[str] = []
+        if changed.is_staged:
+            staged_res = self._run(["git", "diff", "--cached", "--", changed.path], check=False)
+            if staged_res.stdout.strip():
+                sections.append(staged_res.stdout.rstrip())
+        if changed.is_unstaged:
+            unstaged_res = self._run(["git", "diff", "--", changed.path], check=False)
+            if unstaged_res.stdout.strip():
+                sections.append(unstaged_res.stdout.rstrip())
+
+        if len(sections) == 2:
+            combined = (
+                f"# --- Staged Changes ({changed.path}) ---\n"
+                f"{sections[0]}\n\n"
+                f"# --- Unstaged Changes ({changed.path}) ---\n"
+                f"{sections[1]}"
+            )
+        elif sections:
+            combined = sections[0]
+        else:
+            combined = ""
+
+        is_binary = "Binary files " in combined and " differ" in combined
+        if is_binary:
+            return FileDiffPreview(
+                path=changed.path,
+                content=combined,
+                is_binary=True,
+                is_truncated=False,
+                is_untracked=False,
+            )
+
+        encoded = combined.encode("utf-8", errors="replace")
+        if len(encoded) > max_bytes:
+            truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
+            return FileDiffPreview(
+                path=changed.path,
+                content=truncated,
+                is_binary=False,
+                is_truncated=True,
+                is_untracked=False,
+            )
+
+        return FileDiffPreview(
+            path=changed.path,
+            content=combined,
+            is_binary=False,
+            is_truncated=False,
+            is_untracked=False,
+        )
+
+    def _preview_untracked_file(self, rel_path: str, *, max_bytes: int) -> FileDiffPreview:
+        target = self.cwd / rel_path
+        if not target.exists():
+            return FileDiffPreview(
+                path=rel_path,
+                content="(檔案不存在)",
+                is_untracked=True,
+            )
+        if target.is_dir():
+            return FileDiffPreview(
+                path=rel_path,
+                content="(未追蹤目錄)",
+                is_untracked=True,
+            )
+        try:
+            with target.open("rb") as handle:
+                raw = handle.read(max_bytes + 1)
+        except OSError as exc:
+            return FileDiffPreview(
+                path=rel_path,
+                content=f"(無法讀取檔案：{exc})",
+                is_untracked=True,
+            )
+
+        is_truncated = len(raw) > max_bytes
+        sample = raw[:max_bytes]
+        if b"\x00" in sample:
+            return FileDiffPreview(
+                path=rel_path,
+                content="Binary file (untracked) — preview omitted.",
+                is_binary=True,
+                is_truncated=False,
+                is_untracked=True,
+            )
+
+        text = sample.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        header = [
+            f"diff --git a/{rel_path} b/{rel_path}",
+            "new file (untracked)",
+            "--- /dev/null",
+            f"+++ b/{rel_path}",
+            f"@@ -0,0 +1,{len(lines)} @@",
+        ]
+        body = [f"+{line}" for line in lines]
+        return FileDiffPreview(
+            path=rel_path,
+            content="\n".join([*header, *body]),
+            is_binary=False,
+            is_truncated=is_truncated,
+            is_untracked=True,
+        )
+
+    def append_to_gitignore(self, pattern: str) -> tuple[Path, bool]:
+        """Idempotently append a relative ignore pattern to `<repo>/.gitignore`."""
+        clean = pattern.strip().replace("\\", "/")
+        if not clean:
+            raise ValueError("忽略規則不可為空白。")
+        gitignore_path = self.cwd / ".gitignore"
+        existing_lines: list[str] = []
+        raw_text = ""
+        if gitignore_path.is_file():
+            raw_text = gitignore_path.read_text(encoding="utf-8", errors="replace")
+            existing_lines = [line.strip() for line in raw_text.splitlines()]
+        if clean in existing_lines:
+            return gitignore_path, False
+
+        prefix = "" if (not raw_text or raw_text.endswith(("\n", "\r"))) else "\n"
+        gitignore_path.write_text(f"{raw_text}{prefix}{clean}\n", encoding="utf-8")
+        return gitignore_path, True

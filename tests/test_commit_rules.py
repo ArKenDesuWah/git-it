@@ -46,7 +46,7 @@ def test_format_commit_message_normalizes_scope_and_description():
 
 
 def test_format_commit_message_rejects_missing_scope():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Scope"):
         format_commit_message("✨ feat", "   ", "add feature")
 
 

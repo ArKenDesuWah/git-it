@@ -1,0 +1,1183 @@
+"""Main desktop window coordinating Portfolio, Git Workbench, Workers, Theme, and IPC."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from gitit.config import ConfigSnapshot, load_config
+from gitit.desktop.changes_view import ChangesView
+from gitit.desktop.dialogs import PublishOptions, PublishRepoDialog, WorkspaceRootDialog
+from gitit.desktop.history_view import HistoryFilter, HistoryView
+from gitit.desktop.portfolio_panel import PortfolioPanel
+from gitit.desktop.settings_dialog import SettingsDialog
+from gitit.desktop.workers import TaskRunner
+from gitit.git_ops import (
+    ChangedFile,
+    CommitDetail,
+    CommitEntry,
+    FileDiffPreview,
+    GitClient,
+    PullResult,
+    PushResult,
+    RepoSummary,
+)
+from gitit.github_api import GitHubClient
+from gitit.platform.launcher import (
+    LaunchResult,
+    open_in_editor,
+    open_in_explorer,
+    open_in_terminal,
+)
+from gitit.theme import (
+    WORKBENCH_DARK,
+    WORKBENCH_LIGHT,
+    ThemeTokens,
+    compile_qss,
+    load_theme_pack,
+    resolve_theme,
+)
+from gitit.workspace import (
+    DEFAULT_CATEGORY,
+    CategoryDef,
+    ProjectEntry,
+    ProjectOverride,
+    ToolsConfig,
+    WorkspaceConfig,
+    detect_stack_tags,
+    discover_workspace,
+    list_effective_categories,
+    load_workspace_config,
+    normalize_project_key,
+    save_workspace_config,
+)
+
+
+@dataclass(frozen=True)
+class ProjectSnapshot:
+    """Loaded Git state for the active project."""
+
+    project_key: str
+    summary: RepoSummary
+    changes: tuple[ChangedFile, ...]
+    commits: tuple[CommitEntry, ...]
+
+
+class DevManagerWindow(QMainWindow):
+    """Master Dev Manager M1 desktop window."""
+
+    def __init__(
+        self,
+        *,
+        config: WorkspaceConfig | None = None,
+        config_path: Path | None = None,
+        initial_theme_pack: Path | None = None,
+        initial_project: Path | None = None,
+        git_factory: Callable[[Path], GitClient] = GitClient,
+        github_client: Any | None = None,
+        config_loader: Callable[..., ConfigSnapshot] = load_config,
+        editor_opener: Callable[[Path, ToolsConfig], LaunchResult] = open_in_editor,
+        terminal_opener: Callable[[Path, ToolsConfig], LaunchResult] = open_in_terminal,
+        explorer_opener: Callable[[Path], LaunchResult] = open_in_explorer,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("gitit — Master Dev Manager")
+        self.resize(1380, 860)
+        self.setMinimumSize(1040, 680)
+
+        self._config_path = config_path
+        self._git_factory = git_factory
+        self._github_client = github_client if github_client is not None else GitHubClient()
+        self._config_loader = config_loader
+        self._editor_opener = editor_opener
+        self._terminal_opener = terminal_opener
+        self._explorer_opener = explorer_opener
+
+        if config is not None:
+            self._config = config
+            load_warn = None
+        else:
+            self._config, load_warn = load_workspace_config(config_path)
+
+        pack_override = initial_theme_pack or (
+            Path(self._config.appearance.external_theme_pack_path)
+            if self._config.appearance.external_theme_pack_path
+            else None
+        )
+        self._tokens, theme_warn = resolve_theme(
+            self._config.appearance.active_theme_id,
+            pack_override,
+        )
+
+        self._runner = TaskRunner(self)
+        self._projects: list[ProjectEntry] = []
+        self._projects_by_key: dict[str, ProjectEntry] = {}
+        self._active_project: ProjectEntry | None = None
+        self._active_summary: RepoSummary | None = None
+        self._active_changes: list[ChangedFile] = []
+        self._busy = False
+        self._in_flight_tasks = 0
+        self._retry_action: Callable[[], None] | None = None
+
+        self._portfolio_gen = 0
+        self._selection_gen = 0
+        self._diff_gen = 0
+        self._history_gen = 0
+
+        self._focus_timer = QTimer(self)
+        self._focus_timer.setSingleShot(True)
+        self._focus_timer.setInterval(500)
+        self._focus_timer.timeout.connect(self._on_focus_refresh_timeout)
+
+        self._build_ui()
+        self._bind_shortcuts()
+        self.apply_theme(self._tokens)
+
+        if load_warn:
+            self.show_banner(load_warn, tone="warning")
+        elif theme_warn:
+            self.show_banner(theme_warn, tone="warning")
+
+        self.refresh_portfolio(select_path=initial_project)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # ==================== Top Bar ====================
+        top_bar = QFrame()
+        top_bar.setObjectName("topBar")
+        top_bar.setFixedHeight(44)
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(14, 0, 14, 0)
+        top_layout.setSpacing(10)
+
+        brand = QLabel("🐙 gitit")
+        brand.setObjectName("brandTitle")
+        subtitle = QLabel("Dev Manager")
+        subtitle.setObjectName("mutedText")
+        top_layout.addWidget(brand)
+        top_layout.addWidget(subtitle)
+
+        top_layout.addStretch(1)
+        self._breadcrumb_label = QLabel("未選擇專案")
+        self._breadcrumb_label.setObjectName("monoText")
+        top_layout.addWidget(self._breadcrumb_label)
+        top_layout.addStretch(1)
+
+        self._theme_toggle_btn = QPushButton("Dark Theme")
+        self._theme_toggle_btn.clicked.connect(self.toggle_builtin_theme)
+        top_layout.addWidget(self._theme_toggle_btn)
+
+        settings_btn = QPushButton("Settings")
+        settings_btn.setToolTip("開啟設定 (Ctrl+,)")
+        settings_btn.clicked.connect(self.open_settings)
+        top_layout.addWidget(settings_btn)
+
+        outer.addWidget(top_bar)
+
+        # ==================== Subtle Top Progress Bar ====================
+        self._busy_bar = QProgressBar()
+        self._busy_bar.setObjectName("busyBar")
+        self._busy_bar.setRange(0, 0)
+        self._busy_bar.setTextVisible(False)
+        self._busy_bar.setVisible(False)
+        outer.addWidget(self._busy_bar)
+
+        # ==================== Status Banner (Retry & Expandable Detail) ====================
+        self._banner = QFrame()
+        self._banner.setObjectName("statusBanner")
+        self._banner.setVisible(False)
+        banner_outer = QVBoxLayout(self._banner)
+        banner_outer.setContentsMargins(14, 7, 14, 7)
+        banner_outer.setSpacing(6)
+
+        banner_row = QHBoxLayout()
+        self._banner_label = QLabel("")
+        self._banner_label.setWordWrap(True)
+        self._retry_btn = QPushButton("重試")
+        self._retry_btn.setVisible(False)
+        self._retry_btn.clicked.connect(self._on_banner_retry)
+        self._detail_toggle_btn = QPushButton("詳情 ▾")
+        self._detail_toggle_btn.setVisible(False)
+        self._detail_toggle_btn.clicked.connect(self._toggle_banner_detail)
+        close_banner_btn = QPushButton("✕")
+        close_banner_btn.setFixedWidth(28)
+        close_banner_btn.clicked.connect(self._dismiss_banner)
+        banner_row.addWidget(self._banner_label, 1)
+        banner_row.addWidget(self._retry_btn)
+        banner_row.addWidget(self._detail_toggle_btn)
+        banner_row.addWidget(close_banner_btn)
+        banner_outer.addLayout(banner_row)
+
+        self._detail_viewer = QPlainTextEdit()
+        self._detail_viewer.setObjectName("errorDetailViewer")
+        self._detail_viewer.setReadOnly(True)
+        self._detail_viewer.setMaximumHeight(110)
+        self._detail_viewer.setVisible(False)
+        banner_outer.addWidget(self._detail_viewer)
+        outer.addWidget(self._banner)
+
+        # ==================== Body Splitter ====================
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        outer.addWidget(splitter, 1)
+
+        self.portfolio_panel = PortfolioPanel(self._tokens)
+        self.portfolio_panel.set_collapsed_categories(self._config.ui_state.collapsed_categories)
+        self.portfolio_panel.project_selected.connect(self._on_portfolio_project_selected)
+        self.portfolio_panel.refresh_requested.connect(self.refresh_all)
+        self.portfolio_panel.add_root_requested.connect(self._quick_add_root)
+        self.portfolio_panel.manage_settings_requested.connect(self.open_settings)
+        self.portfolio_panel.pin_toggled.connect(self._on_pin_toggled)
+        self.portfolio_panel.category_reassigned.connect(self._on_category_reassigned)
+        self.portfolio_panel.hide_requested.connect(self._on_hide_requested)
+        self.portfolio_panel.quick_open_requested.connect(self._on_quick_open_for_key)
+        self.portfolio_panel.collapsed_changed.connect(self._on_collapsed_changed)
+        splitter.addWidget(self.portfolio_panel)
+
+        # Right side container
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+
+        # Project Header Bar
+        self._project_header = QFrame()
+        self._project_header.setObjectName("projectHeader")
+        header_layout = QHBoxLayout(self._project_header)
+        header_layout.setContentsMargins(18, 12, 18, 12)
+        header_layout.setSpacing(10)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(4)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(8)
+        self._project_title = QLabel("選擇一個專案開始")
+        self._project_title.setObjectName("projectTitle")
+        self._stack_badge = QLabel("")
+        self._stack_badge.setObjectName("badgeStack")
+        self._stack_badge.setVisible(False)
+        title_row.addWidget(self._project_title)
+        title_row.addWidget(self._stack_badge)
+        title_row.addStretch(1)
+
+        self._git_meta_label = QLabel("")
+        self._git_meta_label.setObjectName("monoText")
+        title_col.addLayout(title_row)
+        title_col.addWidget(self._git_meta_label)
+        header_layout.addLayout(title_col, 1)
+
+        # Quick Open buttons
+        self._vscode_btn = QPushButton("VS Code")
+        self._vscode_btn.clicked.connect(lambda: self._quick_open_active("editor"))
+        self._term_btn = QPushButton("Terminal")
+        self._term_btn.clicked.connect(lambda: self._quick_open_active("terminal"))
+        self._folder_btn = QPushButton("Folder")
+        self._folder_btn.clicked.connect(lambda: self._quick_open_active("explorer"))
+        header_layout.addWidget(self._vscode_btn)
+        header_layout.addWidget(self._term_btn)
+        header_layout.addWidget(self._folder_btn)
+
+        # Git action buttons
+        self._pull_btn = QPushButton("↓ Safe Pull")
+        self._pull_btn.clicked.connect(self._on_pull_clicked)
+        self._push_btn = QPushButton("↑ Push")
+        self._push_btn.setProperty("variant", "primary")
+        self._push_btn.clicked.connect(self._on_push_clicked)
+        self._publish_btn = QPushButton("☁ Publish")
+        self._publish_btn.setProperty("variant", "primary")
+        self._publish_btn.clicked.connect(self._on_publish_clicked)
+        self._publish_btn.setVisible(False)
+        self._refresh_btn = QPushButton("Refresh F5")
+        self._refresh_btn.clicked.connect(self.refresh_all)
+
+        header_layout.addWidget(self._pull_btn)
+        header_layout.addWidget(self._push_btn)
+        header_layout.addWidget(self._publish_btn)
+        header_layout.addWidget(self._refresh_btn)
+
+        right_layout.addWidget(self._project_header)
+
+        # Workbench stack: 0 = Empty/Non-Git notice, 1 = Git Workbench Tabs
+        self._body_stack = QStackedWidget()
+        right_layout.addWidget(self._body_stack, 1)
+
+        empty_page = QWidget()
+        empty_layout = QVBoxLayout(empty_page)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_workbench_label = QLabel(
+            "請從左側 Portfolio 選擇專案，或至 Settings 新增工作區根目錄。"
+        )
+        self._empty_workbench_label.setObjectName("mutedText")
+        self._empty_workbench_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(self._empty_workbench_label)
+        self._body_stack.addWidget(empty_page)
+
+        self.tabs = QTabWidget()
+        self.changes_view = ChangesView(self._tokens)
+        self.changes_view.file_selected.connect(self._on_changed_file_selected)
+        self.changes_view.commit_requested.connect(self._on_commit_requested)
+        self.changes_view.ignore_requested.connect(self._on_ignore_requested)
+
+        self.history_view = HistoryView(self._tokens)
+        self.history_view.filter_changed.connect(self._on_history_filter_changed)
+        self.history_view.commit_selected.connect(self._on_commit_selected)
+        self.history_view.load_diff_requested.connect(self._on_load_commit_diff)
+
+        self.tabs.addTab(self.changes_view, "Changes")
+        self.tabs.addTab(self.history_view, "History")
+        self._body_stack.addWidget(self.tabs)
+
+        splitter.addWidget(right_panel)
+        splitter.setSizes([312, 1068])
+
+        self._update_header_actions()
+
+    def _bind_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self.portfolio_panel.focus_search)
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self.portfolio_panel.focus_search)
+        QShortcut(QKeySequence("F5"), self).activated.connect(self.refresh_all)
+        QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self.refresh_all)
+        QShortcut(QKeySequence("Ctrl+,"), self).activated.connect(self.open_settings)
+
+    # ==================== Public Inspection & Action Seams ====================
+
+    @property
+    def active_tokens(self) -> ThemeTokens:
+        """Return the currently applied ThemeTokens."""
+        return self._tokens
+
+    @property
+    def projects(self) -> tuple[ProjectEntry, ...]:
+        """Return currently discovered projects in display order."""
+        return tuple(self._projects)
+
+    @property
+    def active_changes(self) -> tuple[ChangedFile, ...]:
+        """Return changed files for the currently selected project."""
+        return tuple(self._active_changes)
+
+    def select_project_by_path(self, project_path: Path) -> bool:
+        """Select a project by path through the public window interface."""
+        key = normalize_project_key(project_path)
+        entry = self._projects_by_key.get(key)
+        if entry is None:
+            return False
+        self.portfolio_panel.select_project_key(key)
+        self._select_project(entry)
+        return True
+
+    def trigger_quick_open(self, kind: str) -> None:
+        """Launch `editor`, `terminal`, or `explorer` for the active project."""
+        self._quick_open_active(kind)
+
+    def ignore_pattern(self, pattern: str) -> None:
+        """Append a relative pattern to the active project's `.gitignore`."""
+        self._on_ignore_requested(pattern)
+
+    # ==================== Theme Management ====================
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        self._tokens = tokens
+        qss = compile_qss(tokens)
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.setStyleSheet(qss)
+        else:
+            self.setStyleSheet(qss)
+        self.portfolio_panel.apply_theme(tokens)
+        self.changes_view.apply_theme(tokens)
+        self.history_view.apply_theme(tokens)
+        self._theme_toggle_btn.setText(tokens.name)
+
+    def toggle_builtin_theme(self) -> None:
+        next_tokens = WORKBENCH_LIGHT if self._tokens.mode == "dark" else WORKBENCH_DARK
+        self._config = replace(
+            self._config,
+            appearance=replace(
+                self._config.appearance,
+                active_theme_id=next_tokens.id,
+                external_theme_pack_path=None,
+            ),
+        )
+        self._persist_config()
+        self.apply_theme(next_tokens)
+
+    # ==================== Banner / Progress ====================
+
+    def _begin_task(self) -> None:
+        self._in_flight_tasks += 1
+        self._update_busy_indicator()
+
+    def _end_task(self) -> None:
+        self._in_flight_tasks = max(0, self._in_flight_tasks - 1)
+        self._update_busy_indicator()
+
+    def _update_busy_indicator(self) -> None:
+        self._busy_bar.setVisible(self._busy or self._in_flight_tasks > 0)
+
+    def show_banner(
+        self,
+        message: str,
+        *,
+        tone: str = "info",
+        detail: str | None = None,
+        retry: Callable[[], None] | None = None,
+    ) -> None:
+        self._banner_label.setText(message)
+        self._banner.setProperty("tone", tone)
+        self._banner.style().unpolish(self._banner)
+        self._banner.style().polish(self._banner)
+
+        clean_detail = detail.strip() if detail else ""
+        self._detail_viewer.setPlainText(clean_detail)
+        self._detail_viewer.setVisible(False)
+        self._detail_toggle_btn.setText("詳情 ▾")
+        self._detail_toggle_btn.setVisible(bool(clean_detail))
+
+        self._retry_action = retry
+        self._retry_btn.setVisible(retry is not None)
+        self._banner.setVisible(True)
+
+    def _toggle_banner_detail(self) -> None:
+        visible = not self._detail_viewer.isVisible()
+        self._detail_viewer.setVisible(visible)
+        self._detail_toggle_btn.setText("收合 ▴" if visible else "詳情 ▾")
+
+    def _on_banner_retry(self) -> None:
+        action = self._retry_action
+        self._dismiss_banner()
+        if action is not None:
+            action()
+
+    def _dismiss_banner(self) -> None:
+        self._retry_action = None
+        self._detail_viewer.setVisible(False)
+        self._banner.setVisible(False)
+
+    # ==================== Portfolio Scanning ====================
+
+    def refresh_all(self) -> None:
+        current_path = self._active_project.path if self._active_project else None
+        self.refresh_portfolio(select_path=current_path)
+
+    def refresh_portfolio(self, *, select_path: Path | None = None) -> None:
+        self._portfolio_gen += 1
+        gen = self._portfolio_gen
+
+        scan = discover_workspace(self._config)
+        self._projects = list(scan.projects)
+        self._projects_by_key = {p.key: p for p in self._projects}
+        categories = list_effective_categories(self._config, self._projects)
+
+        if scan.warnings:
+            self.show_banner("；".join(scan.warnings), tone="warning")
+
+        target_key: str | None = None
+        if select_path is not None:
+            key = normalize_project_key(select_path)
+            if key in self._projects_by_key:
+                target_key = key
+            elif select_path.is_dir():
+                temp_entry = ProjectEntry(
+                    path=select_path.resolve(),
+                    name=select_path.name,
+                    category=DEFAULT_CATEGORY,
+                    detected_category=DEFAULT_CATEGORY,
+                    stack_tags=detect_stack_tags(select_path),
+                    is_manual=True,
+                )
+                self._projects.insert(0, temp_entry)
+                self._projects_by_key[temp_entry.key] = temp_entry
+                categories = list_effective_categories(self._config, self._projects)
+                target_key = temp_entry.key
+
+        if target_key is None and self._config.ui_state.last_selected_project:
+            last_key = normalize_project_key(self._config.ui_state.last_selected_project)
+            if last_key in self._projects_by_key:
+                target_key = last_key
+
+        if target_key is None and self._projects:
+            target_key = self._projects[0].key
+
+        self.portfolio_panel.set_portfolio(
+            self._projects,
+            categories,
+            root_count=len(self._config.roots),
+            selected_key=target_key,
+        )
+
+        if target_key is not None:
+            self._select_project(self._projects_by_key[target_key])
+        else:
+            self._active_project = None
+            self._active_summary = None
+            self._body_stack.setCurrentIndex(0)
+            self._update_header_actions()
+
+        # Phase 2: Async Git summary badge refresh for each discovered project
+        for entry in self._projects:
+            self._load_portfolio_badge(entry, gen)
+
+    def _load_portfolio_badge(self, entry: ProjectEntry, gen: int) -> None:
+        def _worker() -> RepoSummary:
+            return self._git_factory(entry.path).get_repo_summary()
+
+        def _on_ok(summary: RepoSummary) -> None:
+            if gen != self._portfolio_gen:
+                return
+            self.portfolio_panel.update_project_summary(entry.key, summary)
+
+        self._runner.submit(_worker, on_success=_on_ok)
+
+    # ==================== Project Selection & Snapshot ====================
+
+    def _on_portfolio_project_selected(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        if entry is not None:
+            self._select_project(entry)
+
+    def _select_project(self, entry: ProjectEntry) -> None:
+        previous_key = self._active_project.key if self._active_project else None
+        self._active_project = entry
+        if previous_key != entry.key:
+            self.changes_view.clear_composer(reset_type=True)
+            self.changes_view.clear_diff_preview()
+            self.history_view.clear_detail()
+        self._config = replace(
+            self._config,
+            ui_state=replace(self._config.ui_state, last_selected_project=str(entry.path)),
+        )
+        self._breadcrumb_label.setText(str(entry.path))
+        self._project_title.setText(entry.name)
+        if entry.stack_tags:
+            self._stack_badge.setText(" · ".join(entry.stack_tags))
+            self._stack_badge.setVisible(True)
+        else:
+            self._stack_badge.setVisible(False)
+        self._git_meta_label.setText("讀取 Git 狀態中…")
+        self._update_header_actions()
+        self.refresh_active_project()
+
+    def refresh_active_project(self) -> None:
+        entry = self._active_project
+        if entry is None:
+            return
+        self._selection_gen += 1
+        gen = self._selection_gen
+        history_filter = self.history_view.current_filter()
+
+        def _worker() -> ProjectSnapshot:
+            git = self._git_factory(entry.path)
+            summary = git.get_repo_summary()
+            if not summary.is_repo:
+                return ProjectSnapshot(entry.key, summary, (), ())
+            changes = tuple(git.get_changed_files())
+            commits = tuple(
+                git.get_commit_log(
+                    limit=history_filter.limit,
+                    all_branches=history_filter.all_branches,
+                    commit_type=history_filter.commit_type,
+                    search=history_filter.search,
+                )
+            )
+            return ProjectSnapshot(entry.key, summary, changes, commits)
+
+        def _on_ok(snapshot: ProjectSnapshot) -> None:
+            self._end_task()
+            if gen != self._selection_gen:
+                return
+            self._apply_project_snapshot(snapshot)
+
+        def _on_err(exc: Exception) -> None:
+            self._end_task()
+            if gen != self._selection_gen:
+                return
+            self.show_banner(
+                f"讀取專案狀態失敗：{exc}",
+                tone="error",
+                detail=getattr(exc, "stderr", "") or str(exc),
+                retry=self.refresh_active_project,
+            )
+
+        self._begin_task()
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def _apply_project_snapshot(self, snapshot: ProjectSnapshot) -> None:
+        self._active_summary = snapshot.summary
+        self._active_changes = list(snapshot.changes)
+        self.portfolio_panel.update_project_summary(snapshot.project_key, snapshot.summary)
+
+        if not snapshot.summary.is_repo:
+            self._git_meta_label.setText(
+                "非 Git 倉庫（可使用上方按鈕快速開啟編輯器、終端機或資料夾）"
+            )
+            proj_name = self._active_project.name if self._active_project else ""
+            self._empty_workbench_label.setText(f"「{proj_name}」目前不是 Git 倉庫。")
+            self._body_stack.setCurrentIndex(0)
+            self._update_header_actions()
+            return
+
+        s = snapshot.summary
+        branch_text = s.branch or ("(no commits)" if not s.has_commits else "detached HEAD")
+        fallback_remote = "origin (未設定 upstream)" if s.has_remote else "無遠端 origin"
+        remote_text = s.upstream or fallback_remote
+        sync_text = f"↑{s.ahead} ↓{s.behind}" if s.upstream else ""
+        parts = [f"⎇ {branch_text}", remote_text]
+        if sync_text:
+            parts.append(sync_text)
+        if self._active_project:
+            parts.append(f"Category: {self._active_project.category}")
+        self._git_meta_label.setText("  ·  ".join(parts))
+
+        self.tabs.setTabText(0, f"Changes ({len(snapshot.changes)})")
+        self._body_stack.setCurrentIndex(1)
+        self.changes_view.set_changes(snapshot.changes, is_first_commit=not s.has_commits)
+        self.history_view.set_commits(snapshot.commits)
+        self._update_header_actions()
+
+    def _update_header_actions(self) -> None:
+        has_proj = self._active_project is not None
+        self._vscode_btn.setEnabled(has_proj)
+        self._term_btn.setEnabled(has_proj)
+        self._folder_btn.setEnabled(has_proj)
+        self._refresh_btn.setEnabled(has_proj and not self._busy)
+
+        s = self._active_summary
+        is_repo = bool(has_proj and s is not None and s.is_repo)
+        has_remote = bool(is_repo and s is not None and s.has_remote)
+
+        self._pull_btn.setVisible(is_repo and has_remote)
+        self._pull_btn.setEnabled(bool(has_remote and s and s.branch and not self._busy))
+
+        self._push_btn.setVisible(is_repo and has_remote)
+        if s is not None and s.ahead > 0:
+            self._push_btn.setText(f"↑ Push ({s.ahead})")
+        else:
+            self._push_btn.setText("↑ Push")
+        self._push_btn.setEnabled(bool(has_remote and s and s.has_commits and not self._busy))
+
+        self._publish_btn.setVisible(is_repo and not has_remote)
+        self._publish_btn.setEnabled(bool(is_repo and not has_remote and not self._busy))
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self.changes_view.set_busy(busy)
+        self._update_header_actions()
+        self._update_busy_indicator()
+
+    # ==================== Diff & History Handlers ====================
+
+    def _on_changed_file_selected(self, changed: ChangedFile) -> None:
+        entry = self._active_project
+        if entry is None:
+            return
+        self._diff_gen += 1
+        gen = self._diff_gen
+        self.changes_view.set_diff_loading(changed.display_path)
+
+        def _worker() -> FileDiffPreview:
+            return self._git_factory(entry.path).get_file_diff(changed)
+
+        def _on_ok(preview: FileDiffPreview) -> None:
+            if gen != self._diff_gen:
+                return
+            self.changes_view.show_diff_preview(preview)
+
+        def _on_err(exc: Exception) -> None:
+            if gen != self._diff_gen:
+                return
+            self.changes_view.show_diff_preview(
+                FileDiffPreview(path=changed.path, content=f"無法載入 Diff：{exc}")
+            )
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def _on_history_filter_changed(self, flt: HistoryFilter) -> None:
+        entry = self._active_project
+        if entry is None or not (self._active_summary and self._active_summary.is_repo):
+            return
+        self._history_gen += 1
+        gen = self._history_gen
+
+        def _worker() -> list[CommitEntry]:
+            return self._git_factory(entry.path).get_commit_log(
+                limit=flt.limit,
+                all_branches=flt.all_branches,
+                commit_type=flt.commit_type,
+                search=flt.search,
+            )
+
+        def _on_ok(entries: list[CommitEntry]) -> None:
+            self._end_task()
+            if gen != self._history_gen:
+                return
+            self.history_view.set_commits(entries)
+
+        def _on_err(exc: Exception) -> None:
+            self._end_task()
+            if gen != self._history_gen:
+                return
+            self.show_banner(
+                f"讀取 Commit 歷史失敗：{exc}",
+                tone="error",
+                detail=getattr(exc, "stderr", "") or str(exc),
+                retry=lambda: self._on_history_filter_changed(flt),
+            )
+
+        self._begin_task()
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def _on_commit_selected(self, commit_hash: str) -> None:
+        entry = self._active_project
+        if entry is None:
+            return
+        self._history_gen += 1
+        gen = self._history_gen
+
+        def _worker() -> CommitDetail:
+            return self._git_factory(entry.path).get_commit_detail(commit_hash)
+
+        def _on_ok(detail: CommitDetail) -> None:
+            self._end_task()
+            if gen != self._history_gen:
+                return
+            self.history_view.show_commit_detail(detail)
+
+        def _on_err(exc: Exception) -> None:
+            self._end_task()
+            if gen != self._history_gen:
+                return
+            self.show_banner(
+                f"讀取 Commit 詳情失敗：{exc}",
+                tone="error",
+                detail=getattr(exc, "stderr", "") or str(exc),
+                retry=lambda: self._on_commit_selected(commit_hash),
+            )
+
+        self._begin_task()
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def _on_load_commit_diff(self, commit_hash: str) -> None:
+        entry = self._active_project
+        if entry is None:
+            return
+        self._history_gen += 1
+        gen = self._history_gen
+
+        def _worker() -> str:
+            return self._git_factory(entry.path).get_commit_diff(commit_hash)
+
+        def _on_ok(diff_text: str) -> None:
+            self._end_task()
+            if gen != self._history_gen:
+                return
+            self.history_view.show_commit_diff(diff_text)
+
+        def _on_err(exc: Exception) -> None:
+            self._end_task()
+            if gen != self._history_gen:
+                return
+            self.show_banner(
+                f"載入 Commit Diff 失敗：{exc}",
+                tone="error",
+                detail=getattr(exc, "stderr", "") or str(exc),
+                retry=lambda: self._on_load_commit_diff(commit_hash),
+            )
+
+        self._begin_task()
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    # ==================== Git Mutations (Commit / Push / Pull / Publish) ====================
+
+    def _on_commit_requested(self, selected_paths: list[str], message: str) -> None:
+        entry = self._active_project
+        if entry is None or self._busy:
+            return
+        snapshot_files = list(self._active_changes)
+        self._set_busy(True)
+
+        def _worker() -> str:
+            git = self._git_factory(entry.path)
+            git.sync_staging(snapshot_files, selected_paths)
+            return git.commit(message)
+
+        def _on_ok(_out: str) -> None:
+            self._set_busy(False)
+            self.changes_view.clear_composer()
+            self.show_banner(f"Commit 成功：{message}", tone="success")
+            self.refresh_active_project()
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False)
+            self.show_banner(
+                f"Commit 失敗：{exc}",
+                tone="error",
+                detail=getattr(exc, "stderr", "") or str(exc),
+            )
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def _on_ignore_requested(self, pattern: str) -> None:
+        entry = self._active_project
+        if entry is None or self._busy:
+            return
+        self._set_busy(True)
+
+        def _worker() -> tuple[Path, bool]:
+            return self._git_factory(entry.path).append_to_gitignore(pattern)
+
+        def _on_ok(result: tuple[Path, bool]) -> None:
+            self._set_busy(False)
+            _path, added = result
+            if added:
+                self.show_banner(f"已將「{pattern}」加入 .gitignore。", tone="success")
+            else:
+                self.show_banner(f"「{pattern}」已存在於 .gitignore 中。", tone="info")
+            self.refresh_active_project()
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False)
+            self.show_banner(f"寫入 .gitignore 失敗：{exc}", tone="error")
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def _on_pull_clicked(self) -> None:
+        entry = self._active_project
+        summary = self._active_summary
+        if entry is None or summary is None or not summary.branch or self._busy:
+            return
+        self._run_safe_pull(entry.path, summary.branch)
+
+    def _run_safe_pull(self, repo_path: Path, branch: str) -> None:
+        self._set_busy(True)
+
+        def _worker() -> PullResult:
+            return self._git_factory(repo_path).pull(branch)
+
+        def _on_ok(res: PullResult) -> None:
+            self._set_busy(False)
+            if res.ok:
+                self.show_banner(f"Safe Pull 完成（origin/{branch}）。", tone="success")
+            else:
+                detail = res.stderr or res.stdout or "請檢查衝突或網路狀態。"
+                self.show_banner(
+                    "Safe Pull 失敗，請展開詳情檢視 Git 訊息。",
+                    tone="error",
+                    detail=detail,
+                )
+            self.refresh_active_project()
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False)
+            self.show_banner(f"Safe Pull 發生錯誤：{exc}", tone="error")
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def _on_push_clicked(self) -> None:
+        entry = self._active_project
+        summary = self._active_summary
+        if entry is None or summary is None or self._busy:
+            return
+        set_upstream = summary.upstream is None
+        branch = summary.branch or None
+        self._set_busy(True)
+
+        def _worker() -> PushResult:
+            return self._git_factory(entry.path).push(branch=branch, set_upstream=set_upstream)
+
+        def _on_ok(res: PushResult) -> None:
+            self._set_busy(False)
+            if res.ok:
+                suffix = "（已自動設定 upstream）" if res.used_set_upstream else ""
+                self.show_banner(f"Push 成功{suffix}。", tone="success")
+                self.refresh_active_project()
+                return
+
+            if res.rejected_non_fast_forward and branch:
+                answer = QMessageBox.question(
+                    self,
+                    "遠端有較新的 Commit",
+                    "遠端分支已有本機尚未拉取的變更，Push 已安全中止。\n"
+                    f"是否執行 Safe Pull（git pull origin {branch}）？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self._run_safe_pull(entry.path, branch)
+                else:
+                    self.show_banner("Push 已取消（未執行 force push）。", tone="warning")
+                return
+
+            detail = res.stderr or res.stdout or "未知錯誤"
+            self.show_banner(
+                "Push 失敗，請展開詳情檢視 Git 訊息。",
+                tone="error",
+                detail=detail,
+            )
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False)
+            self.show_banner(f"Push 發生錯誤：{exc}", tone="error")
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def _on_publish_clicked(self) -> None:
+        entry = self._active_project
+        summary = self._active_summary
+        if entry is None or summary is None or self._busy:
+            return
+        if not summary.has_commits:
+            self.show_banner(
+                "目前倉庫尚無任何 Commit，請先建立首個 Commit 再 Publish。",
+                tone="warning",
+            )
+            return
+
+        cfg_snap = self._config_loader(cwd=entry.path)
+        if not cfg_snap.token:
+            self.show_banner(
+                f"找不到 GITHUB_TOKEN，請至 Settings 或 '{cfg_snap.global_config_path}' "
+                "設定後再 Publish。",
+                tone="warning",
+            )
+            return
+
+        dlg = PublishRepoDialog(
+            default_name=entry.name,
+            default_branch=summary.branch or "main",
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        opts: PublishOptions = dlg.result_options()
+        token = cfg_snap.token
+        self._set_busy(True)
+
+        def _worker() -> str:
+            res = self._github_client.create_repo(
+                opts.repo_name,
+                token=token,
+                private=opts.private,
+                description=opts.description,
+            )
+            if not res.ok or not res.clone_url:
+                raise RuntimeError(res.error or "建立 GitHub 倉庫失敗。")
+            self._git_factory(entry.path).add_remote_and_publish(
+                res.clone_url,
+                default_branch=opts.default_branch,
+            )
+            return res.html_url or res.clone_url
+
+        def _on_ok(url: str) -> None:
+            self._set_busy(False)
+            self.show_banner(f"已成功 Publish 至 GitHub：{url}", tone="success")
+            self.refresh_active_project()
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False)
+            self.show_banner(f"Publish 失敗：{exc}", tone="error")
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    # ==================== Quick Open & Portfolio Overrides ====================
+
+    def _quick_open_active(self, kind: str) -> None:
+        if self._active_project is not None:
+            self._launch_tool(self._active_project.path, kind)
+
+    def _on_quick_open_for_key(self, project_key: str, kind: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        if entry is not None:
+            self._launch_tool(entry.path, kind)
+
+    def _launch_tool(self, target_dir: Path, kind: str) -> None:
+        if kind == "editor":
+            res = self._editor_opener(target_dir, self._config.tools)
+        elif kind == "terminal":
+            res = self._terminal_opener(target_dir, self._config.tools)
+        else:
+            res = self._explorer_opener(target_dir)
+        if not res.ok and res.error:
+            self.show_banner(res.error, tone="error")
+
+    def _update_project_override(
+        self,
+        project_key: str,
+        *,
+        extra_category: str | None = None,
+        refresh_selected: bool = True,
+        **changes: Any,
+    ) -> None:
+        overrides = dict(self._config.project_overrides)
+        existing = overrides.get(project_key, ProjectOverride())
+        overrides[project_key] = replace(existing, **changes)
+
+        cats = list(self._config.categories)
+        if extra_category and not any(c.label == extra_category for c in cats):
+            cats.append(CategoryDef(id=extra_category, label=extra_category, order=len(cats)))
+
+        self._config = replace(self._config, categories=tuple(cats), project_overrides=overrides)
+        self._persist_config()
+        if refresh_selected:
+            self.refresh_all()
+        else:
+            self.refresh_portfolio()
+
+    def _on_pin_toggled(self, project_key: str, pinned: bool) -> None:
+        self._update_project_override(project_key, pinned=pinned)
+
+    def _on_category_reassigned(self, project_key: str, category_label: str) -> None:
+        self._update_project_override(
+            project_key,
+            extra_category=category_label,
+            category=category_label,
+        )
+
+    def _on_hide_requested(self, project_key: str) -> None:
+        self._update_project_override(project_key, refresh_selected=False, hidden=True)
+
+    def _on_collapsed_changed(self, collapsed: list[str]) -> None:
+        self._config = replace(
+            self._config,
+            ui_state=replace(self._config.ui_state, collapsed_categories=tuple(collapsed)),
+        )
+
+    def _quick_add_root(self) -> None:
+        dlg = WorkspaceRootDialog(parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            new_roots = (*self._config.roots, dlg.result_root())
+            self._config = replace(self._config, roots=new_roots)
+            self._persist_config()
+            self.refresh_all()
+
+    def open_settings(self) -> None:
+        dlg = SettingsDialog(self._config, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._config = dlg.result_config()
+        self._persist_config()
+        tokens, warn = resolve_theme(
+            self._config.appearance.active_theme_id,
+            self._config.appearance.external_theme_pack_path,
+        )
+        self.apply_theme(tokens)
+        if warn:
+            self.show_banner(warn, tone="warning")
+        self.refresh_all()
+
+    # ==================== External Orchestrator IPC ====================
+
+    def handle_ipc_command(self, payload: dict[str, Any]) -> bool:
+        """Handle `focus`, `open_project`, or `apply_theme` commands from QLocalServer."""
+        cmd = payload.get("command")
+        if cmd == "focus":
+            self._focus_window()
+            return True
+
+        if cmd == "open_project":
+            raw_path = payload.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return False
+            target = Path(raw_path).expanduser()
+            if not target.is_dir():
+                return False
+            self._focus_window()
+            self.refresh_portfolio(select_path=target)
+            return True
+
+        if cmd == "apply_theme":
+            pack_path = payload.get("pack_path")
+            theme_id = payload.get("theme_id")
+            if isinstance(pack_path, str) and pack_path.strip():
+                tokens, err = load_theme_pack(Path(pack_path))
+                if tokens is None:
+                    self.show_banner(err or "無法載入外部主題包。", tone="warning")
+                    return False
+                self._config = replace(
+                    self._config,
+                    appearance=replace(
+                        self._config.appearance, external_theme_pack_path=pack_path.strip()
+                    ),
+                )
+                self._persist_config()
+                self.apply_theme(tokens)
+                return True
+            if isinstance(theme_id, str) and theme_id.strip():
+                tokens, _ = resolve_theme(theme_id.strip())
+                self._config = replace(
+                    self._config,
+                    appearance=replace(
+                        self._config.appearance,
+                        active_theme_id=tokens.id,
+                        external_theme_pack_path=None,
+                    ),
+                )
+                self._persist_config()
+                self.apply_theme(tokens)
+                return True
+            return False
+
+        return False
+
+    def _focus_window(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    # ==================== Lifecycle ====================
+
+    def _persist_config(self) -> None:
+        try:
+            save_workspace_config(self._config, self._config_path)
+        except OSError as exc:
+            self.show_banner(f"儲存設定檔失敗：{exc}", tone="error")
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt override)
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and self._config.appearance.refresh_on_focus
+            and not self._busy
+            and self._active_project is not None
+        ):
+            self._focus_timer.start()
+
+    def _on_focus_refresh_timeout(self) -> None:
+        if self.isActiveWindow() and not self._busy and self._active_project is not None:
+            self.refresh_active_project()
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802 (Qt override)
+        self._focus_timer.stop()
+        self._persist_config()
+        self._runner.wait_for_done(2000)
+        super().closeEvent(event)

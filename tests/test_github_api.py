@@ -108,16 +108,24 @@ def test_fetch_repos_handles_404_user_not_found():
 def test_create_repo_returns_clone_url_on_201():
     def fake_opener(req: urllib.request.Request, timeout: float = 15.0):
         assert req.get_method() == "POST"
+        assert req.get_header("X-github-api-version") == "2022-11-28"
         body = json.loads(req.data.decode("utf-8"))
         assert body["name"] == "new-proj"
         assert body["private"] is True
-        return _FakeResponse(201, {"clone_url": "https://github.com/alice/new-proj.git"})
+        return _FakeResponse(
+            201,
+            {
+                "clone_url": "https://github.com/alice/new-proj.git",
+                "html_url": "https://github.com/alice/new-proj",
+            },
+        )
 
     client = GitHubClient(opener=fake_opener)
     result = client.create_repo("new-proj", token="ghp_ok", private=True)
 
     assert result.ok is True
     assert result.clone_url == "https://github.com/alice/new-proj.git"
+    assert result.html_url == "https://github.com/alice/new-proj"
     assert result.error is None
 
 

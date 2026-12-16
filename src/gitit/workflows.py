@@ -15,8 +15,8 @@ from gitit.commit_rules import (
 from gitit.config import (
     ConfigSnapshot,
     InitPreferences,
-    get_global_prefs_path,
     load_init_preferences,
+    mask_secret,
     write_env_template,
     write_prefs_template,
 )
@@ -53,14 +53,6 @@ class GitHubService(Protocol):
         private: bool = True,
         description: str = "Initialized by gitit",
     ) -> CreateRepoResult: ...
-
-
-def _mask_secret(value: str | None) -> str:
-    if not value:
-        return "未設定"
-    if len(value) <= 4:
-        return "****"
-    return f"{value[:4]}****"
 
 
 def _notify_legacy_env_if_needed(ui: Prompter, config: ConfigSnapshot) -> None:
@@ -892,7 +884,7 @@ def run_config_workflow(
         ui.info("📄 已載入認證來源：無（僅檢查環境變數）")
 
     ui.info(f"👤 GITHUB_USERNAME：{config.username or '未設定'}")
-    ui.info(f"🔑 GITHUB_TOKEN   ：{_mask_secret(config.token)}")
+    ui.info(f"🔑 GITHUB_TOKEN   ：{mask_secret(config.token)}")
     _notify_legacy_env_if_needed(ui, config)
 
     if not config.global_config_path.exists():
@@ -1148,9 +1140,7 @@ def run_smart_workflow(
     _notify_legacy_env_if_needed(ui, config)
 
     resolved_prefs_path = (
-        prefs_path
-        if prefs_path is not None
-        else get_global_prefs_path(config.global_config_path.parent.parent.parent)
+        prefs_path if prefs_path is not None else config.global_config_path.parent / "config.toml"
     )
 
     if not git.is_repository():

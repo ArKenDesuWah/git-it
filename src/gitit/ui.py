@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -97,10 +98,8 @@ def ensure_utf8_stdio() -> None:
         reconfigure = getattr(stream, "reconfigure", None)
         encoding = getattr(stream, "encoding", "") or ""
         if callable(reconfigure) and encoding.lower().replace("-", "") != "utf8":
-            try:
+            with contextlib.suppress(Exception):
                 reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
 
 
 class QuestionaryUI:

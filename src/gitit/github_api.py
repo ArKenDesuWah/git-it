@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-USER_AGENT = "gitit-cli"
+from gitit import __version__
+
+USER_AGENT = f"gitit/{__version__}"
 ACCEPT_HEADER = "application/vnd.github+json"
+API_VERSION_HEADER = "2022-11-28"
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,7 @@ class CreateRepoResult:
 
     ok: bool
     clone_url: str | None = None
+    html_url: str | None = None
     error: str | None = None
 
 
@@ -56,9 +61,9 @@ def _extract_api_error(exc: urllib.error.HTTPError) -> str:
 
     errors = data.get("errors")
     if isinstance(errors, list):
-        for err in errors:
-            if isinstance(err, dict) and err.get("message"):
-                details.append(str(err["message"]))
+        details.extend(
+            str(err["message"]) for err in errors if isinstance(err, dict) and err.get("message")
+        )
 
     return " — ".join(details) if details else (exc.reason or f"HTTP {exc.code}")
 
@@ -79,6 +84,7 @@ class GitHubClient:
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": ACCEPT_HEADER,
+            "X-GitHub-Api-Version": API_VERSION_HEADER,
         }
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -133,7 +139,8 @@ class GitHubClient:
         return self._fetch_public_repos(username)
 
     def _fetch_public_repos(self, username: str) -> FetchReposResult:
-        url = f"https://api.github.com/users/{username}/repos?per_page=100&sort=updated"
+        encoded_user = urllib.parse.quote(username.strip(), safe="")
+        url = f"https://api.github.com/users/{encoded_user}/repos?per_page=100&sort=updated"
         req = urllib.request.Request(url, headers=self._headers(None))
         try:
             repos = self._read_repo_list(req)
@@ -197,7 +204,12 @@ class GitHubClient:
             with self._opener(req, timeout=self._timeout) as response:
                 if response.status == 201:
                     data = json.loads(response.read().decode("utf-8"))
-                    return CreateRepoResult(ok=True, clone_url=str(data["clone_url"]))
+                    html_url = data.get("html_url")
+                    return CreateRepoResult(
+                        ok=True,
+                        clone_url=str(data["clone_url"]),
+                        html_url=str(html_url) if html_url else None,
+                    )
                 return CreateRepoResult(
                     ok=False,
                     error=f"建立倉庫未回傳預期狀態（HTTP {response.status}）。",

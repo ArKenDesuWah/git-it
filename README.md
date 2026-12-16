@@ -1,12 +1,16 @@
 # 🐙 gitit
 
-> Get it done — a single-command interactive dev foundation CLI integrating **Project Init**, **Git / GitHub workflows**, and **Python (`uv`) management**.
+> Get it done — a **Master Dev Manager** combining a single-command interactive CLI (`gitit`) and a native **PySide6 Desktop Workbench** (`gitit app` / `gitit-app`) for multi-project Portfolio management, Git/GitHub workflows, Project Init, and Python (`uv`) management.
 
 [![English](https://img.shields.io/badge/Language-English-6C5CE7?style=flat-square)](./README.md) [![繁體中文](https://img.shields.io/badge/語言-繁體中文-gray?style=flat-square)](./README.tw-HK.md)
 
 ## ✨ Core Features
 
-- **Zero-Memorization Interactive Hub (`gitit`)**:
+- **Native PySide6 Desktop Workbench (`gitit app` / `gitit-app`, optional extra `gitit[app]`)**:
+  - Multi-root **Portfolio Sidebar** with flexible folder scan modes (`categorized`, `flat`, `recursive`), custom user categories (create/rename/reorder), non-destructive Pin/Move/Hide overrides (`~/.config/gitit/workspace.json`), semantic status colors, and one-click Quick Open (**VS Code / Terminal / Explorer**).
+  - Single-project **Git Workbench**: file-level staging sync, unified diff preview, right-click `.gitignore` helper for untracked files, 17-type Gitmoji Commit Composer with live validation, Safe Pull / Push / Publish, and filterable History + on-demand full diff.
+  - Built-in **Workbench Dark / Light** themes compiled from semantic `ThemeTokens`, plus a single-instance `QLocalServer` IPC seam (`focus`, `open_project`, `apply_theme`) and `--self-test`.
+- **Zero-Memorization Interactive CLI Hub (`gitit`)**:
   - Remember just **one command**: `gitit`.
   - **Inside a Git repository**: Automatically detects repo status and highlights the most relevant next action by default (Commit changes, Push unpushed commits, Publish to GitHub, or Browse Commit Log), while keeping **Log**, **Config**, and (for Python projects) **📦 Python / `uv` management** directly in the menu.
   - **Outside a Git repository**: Offers **📥 Clone a GitHub repository**, **✨ Create a new project** (Python/`uv`, Zero-build Web, React+Vite, or blank Git), and **⚙️ Config & Preferences**.
@@ -109,23 +113,34 @@ Examples:
 
 ## 🚀 Installation
 
-This project is managed with [`uv`](https://docs.astral.sh/uv/).
+Requires **Python >= 3.13** and [`uv`](https://docs.astral.sh/uv/).
 
 ### 1. Clone and Sync Dependencies
 
 ```bash
-git clone https://github.com/inastory/github-submit-tool.git
-cd github-submit-tool
+git clone https://github.com/ArKenDesuWah/git-it.git
+cd git-it
 uv sync --dev
 ```
 
-### 2. Install Globally (`uv tool`)
+### 2. Launch the Desktop App (`gitit[app]`)
 
 ```bash
-uv tool install . --force
+uv run gitit app
+# Side-effect-free runtime check:
+uv run gitit app --self-test
 ```
 
-### 3. Editable Install (for Local Development)
+### 3. Install Globally (`uv tool`)
+
+```bash
+# CLI only (lightweight):
+uv tool install . --force
+# CLI + PySide6 Desktop App (`gitit app` & `gitit-app`):
+uv tool install ".[app]" --force
+```
+
+### 4. Editable Install (for Local Development)
 
 ```bash
 uv tool install --editable . --force
