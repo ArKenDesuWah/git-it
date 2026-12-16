@@ -16,6 +16,8 @@
   - Powered by `questionary` (`prompt_toolkit`) for smooth arrow/space navigation and clean rendering on Windows, macOS, and Linux terminals.
 - **Safety-First Git Operations**:
   - Every subprocess uses argument lists (no shell injection), avoids forced overwrites or automatic rebases, blocks publishing empty 0-commit repositories, automatically sets upstream (`git push -u origin <branch>`) for untracked branches, and offers safe `git pull` guidance on non-fast-forward rejection.
+- **Interactive Commit History (`gitit log`)**:
+  - Browse recent commits interactively, inspect full commit messages and `--stat` summaries, expand full diffs on demand, and filter by `--type`, `--search`, `--all`, `-n/--limit`, or `--plain`.
 - **On-Demand GitHub Token Configuration**:
   - Local commit and push workflows work immediately without a token; `GITHUB_TOKEN` is checked only when using GitHub API features (private repo Clone or one-click Publish).
 
@@ -136,10 +138,14 @@ gitit
 Other CLI commands and flags:
 
 ```bash
-gitit --help          # Show usage and available commands
-gitit --version       # Show installed gitit version
-gitit config          # Inspect active configuration and sources
-gitit config --init   # Create ~/.config/gitit/.env template
+gitit --help                       # Show usage and available commands
+gitit --version                    # Show installed gitit version
+gitit log                          # Interactive commit history browser
+gitit log -n 10 --type feat        # Filter recent commits by type
+gitit log --all --search cli       # Search across all branches
+gitit log --plain                  # Non-interactive plain-text log
+gitit config                       # Inspect active configuration and sources
+gitit config --init                # Create ~/.config/gitit/.env template
 ```
 
 ## 🧪 Development & Verification
