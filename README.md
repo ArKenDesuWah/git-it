@@ -7,8 +7,8 @@
 ## ✨ Core Features
 
 - **Native PySide6 Desktop Workbench (`gitit app` / `gitit-app`, optional extra `gitit[app]`)**:
-  - Multi-root **Portfolio Sidebar** with flexible folder scan modes (`categorized`, `flat`, `recursive`), custom user categories (create/rename/reorder), Pinned & Recent MRU sections, non-destructive Pin/Move/Hide overrides (`~/.config/gitit/workspace.json`), semantic status colors, and one-click Quick Open (**VS Code / WT / CMD / PowerShell / Explorer**).
-  - Single-project **Git Workbench**: file-level staging sync, unified diff preview, right-click `.gitignore` helper for untracked files, 17-type Gitmoji Commit Composer with live validation, Safe Pull / Push / Publish, and filterable History + on-demand full diff.
+  - Multi-root **Portfolio Sidebar** with flexible folder scan modes (`categorized`, `flat`, `recursive`), custom user categories (create/rename/reorder), reorderable **Pinned** projects (drag-and-drop & right-click Up/Down/Top/Bottom), non-destructive Pin/Move/Hide overrides (`~/.config/gitit/workspace.json`), semantic status colors, one-click Quick Open (**VS Code / WT / CMD / PowerShell / Explorer**), and `+` menu (**Project Init Wizard**, **GitHub Clone**, **Add Root**).
+  - 4-tab **Project Workbench** (including full Non-Git project support): **Changes** (staging sync, diff preview, `.gitignore` helper, Gitmoji commit, Pull/Push/Publish), **History** (filterable log & on-demand diff), **Files** (lazy tree explorer + read-only text/image preview + jump to VS Code/Explorer), and **Scripts & Env** (auto-detected `pyproject.toml` / `package.json` / `scripts/` runner with in-app `QProcess` live console + external terminal launch, plus visual Python/`uv` dependency & global `uv Tools` manager).
   - Built-in **Workbench Dark / Light** themes compiled from semantic `ThemeTokens`, plus a single-instance `QLocalServer` IPC seam (`focus`, `open_project`, `apply_theme`) and `--self-test`.
 - **CLI Multi-Project Quick Open (`gitit open` & `gitit` Hub)**:
   - Shares the exact same `~/.config/gitit/workspace.json` index as `gitit-app` (Pinned → Recent → Category).

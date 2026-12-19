@@ -7,8 +7,8 @@
 ## ✨ 核心特色
 
 - **原生 PySide6 桌面工作台（`gitit app` / `gitit-app`，可選依賴 `gitit[app]`）**：
-  - **多根目錄 Portfolio 側邊欄**：支援 `categorized` / `flat` / `recursive` 自選掃描結構、自訂分類（新增／改名／排序）、Pinned 與 Recent 最近開啟區塊、不搬檔 Pin／改分類／隱藏覆寫（`~/.config/gitit/workspace.json`）、語意色彩狀態徽章，以及一鍵開啟 **VS Code / Windows Terminal / CMD / PowerShell / Explorer**。
-  - **單專案 Git 工作台**：精準勾選暫存同步、Unified Diff 語法著色預覽、Untracked 檔案右鍵加入 `.gitignore`、17 種 Gitmoji Commit 即時驗證編寫器、Safe Pull / Push / Publish，以及可篩選的 History 與按需完整 Diff。
+  - **多根目錄 Portfolio 側邊欄**：支援 `categorized` / `flat` / `recursive` 自選掃描結構、自訂分類（新增／改名／排序）、可拖曳與右鍵排序的 **Pinned 置頂區塊**、不搬檔 Pin／改分類／隱藏覆寫（`~/.config/gitit/workspace.json`）、語意色彩狀態徽章、一鍵開啟 **VS Code / Windows Terminal / CMD / PowerShell / Explorer**，以及 `+` 選單（**新建專案精靈**、**GitHub Clone**、**新增根目錄**）。
+  - **4 分頁單專案工作台（含 Non-Git 專案完整支援）**：**Changes**（暫存同步、Diff 預覽、`.gitignore` 快捷忽略、17 種 Gitmoji Commit、Pull/Push/Publish）、**History**（篩選與按需 Diff）、**Files**（惰性檔案樹＋文字／圖片唯讀預覽＋跳轉 VS Code／Explorer）、**Scripts & Env**（自動偵測 `pyproject.toml`／`package.json`／`scripts/`，支援內嵌 `QProcess` 即時輸出＋`Stop` 與外部終端機執行，並整合視覺化 `uv` 套件管理與頂部全域 `uv Tools` 管理器）。
   - **內建深／淺雙主題與聯邦接縫**：由單一 `ThemeTokens` 編譯 QSS，內建 `QLocalServer` 單一實例與 `focus` / `open_project` / `apply_theme` JSON IPC 及 `--self-test`。
 - **CLI 多專案切換與快速開啟（`gitit open` 與 `gitit` 主選單）**：
   - 與 `gitit-app` 共用同一份 `~/.config/gitit/workspace.json`（Pin → Recent → 分類排序）。
