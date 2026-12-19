@@ -446,13 +446,48 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
     border: 1px solid {t.border_subtle};
 }}
 
-QPlainTextEdit#diffViewer, QPlainTextEdit#statViewer {{
+QPlainTextEdit#diffViewer,
+QPlainTextEdit#statViewer,
+QPlainTextEdit#filePreviewViewer,
+QPlainTextEdit#consoleViewer {{
     font-family: {t.font_mono};
     font-size: 12px;
     background-color: {t.bg_canvas};
     border: 1px solid {t.border_subtle};
     border-radius: {t.radius_sm}px;
     padding: 6px;
+}}
+
+QFrame#scriptRow, QFrame#toolRow {{
+    background-color: {t.bg_elevated};
+    border: 1px solid {t.border_subtle};
+    border-radius: {t.radius_sm}px;
+}}
+
+QPushButton[variant="danger"] {{
+    background-color: {t.status_danger_bg};
+    color: {t.status_danger};
+    border: 1px solid {t.status_danger};
+    font-weight: 600;
+}}
+QPushButton[variant="danger"]:hover {{
+    background-color: {t.status_danger};
+    color: {t.accent_text};
+}}
+QPushButton[variant="danger"]:disabled {{
+    background-color: {t.bg_surface};
+    color: {t.text_muted};
+    border-color: {t.border_subtle};
+}}
+
+QPushButton[variant="accentSoft"] {{
+    background-color: {t.status_success_bg};
+    color: {t.status_success};
+    border: 1px solid {t.status_success};
+    font-weight: 600;
+}}
+QPushButton[variant="accentSoft"]:hover {{
+    background-color: {t.bg_hover};
 }}
 
 QPushButton, QToolButton {{

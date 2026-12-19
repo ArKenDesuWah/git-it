@@ -5,8 +5,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from PySide6.QtCore import QModelIndex, QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import (
+    QColor,
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QFont,
+    QFontMetrics,
+    QPainter,
+    QPen,
+)
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
@@ -32,6 +42,133 @@ _ROLE_PROJECT_KEY = int(Qt.ItemDataRole.UserRole) + 1
 _ROLE_CATEGORY_LABEL = int(Qt.ItemDataRole.UserRole) + 2
 _ROLE_ENTRY = int(Qt.ItemDataRole.UserRole) + 3
 _ROLE_SUMMARY = int(Qt.ItemDataRole.UserRole) + 4
+_PINNED_GROUP_ID = "PINNED"
+
+
+def _compute_reordered_keys(
+    keys: Sequence[str],
+    from_idx: int,
+    insert_idx: int,
+) -> list[str] | None:
+    """Move item at `from_idx` to gap `insert_idx`, returning new list if changed."""
+    items = list(keys)
+    n = len(items)
+    if n < 2 or from_idx < 0 or from_idx >= n:
+        return None
+    clamped = max(0, min(insert_idx, n))
+    if clamped == from_idx or clamped == from_idx + 1:
+        return None
+    moved = items.pop(from_idx)
+    if from_idx < clamped:
+        clamped -= 1
+    items.insert(clamped, moved)
+    return items if items != list(keys) else None
+
+
+class PortfolioTreeWidget(QTreeWidget):
+    """QTreeWidget allowing safe drag-and-drop reordering strictly within PINNED."""
+
+    pinned_reordered = Signal(list)  # list[str] of normalized project keys
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    def _pinned_group(self) -> QTreeWidgetItem | None:
+        for idx in range(self.topLevelItemCount()):
+            group = self.topLevelItem(idx)
+            if group is not None and group.data(0, _ROLE_CATEGORY_LABEL) == _PINNED_GROUP_ID:
+                return group
+        return None
+
+    def _is_draggable_pinned_item(self, item: QTreeWidgetItem | None) -> bool:
+        if item is None:
+            return False
+        parent = item.parent()
+        return (
+            parent is not None
+            and parent.data(0, _ROLE_CATEGORY_LABEL) == _PINNED_GROUP_ID
+            and parent.childCount() >= 2
+        )
+
+    def startDrag(self, supported_actions: Qt.DropAction) -> None:  # noqa: N802
+        if not self._is_draggable_pinned_item(self.currentItem()):
+            return
+        super().startDrag(supported_actions)
+
+    def _is_valid_pinned_drop_target(self, pos: QPoint) -> bool:
+        pinned_group = self._pinned_group()
+        if pinned_group is None or not self._is_draggable_pinned_item(self.currentItem()):
+            return False
+        target = self.itemAt(pos)
+        if target is None:
+            return False
+        return target is pinned_group or target.parent() is pinned_group
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if event.source() is self and self._is_draggable_pinned_item(self.currentItem()):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        if event.source() is not self or not self._is_valid_pinned_drop_target(
+            event.position().toPoint()
+        ):
+            event.ignore()
+            return
+        super().dragMoveEvent(event)
+        event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        # Never let Qt's default InternalMove mutate/delete rows behind our back
+        pinned_group = self._pinned_group()
+        dragged = self.currentItem()
+        if (
+            event.source() is not self
+            or pinned_group is None
+            or dragged is None
+            or dragged.parent() is not pinned_group
+        ):
+            event.ignore()
+            return
+
+        drop_point = event.position().toPoint()
+        target = self.itemAt(drop_point)
+        if target is None or (target is not pinned_group and target.parent() is not pinned_group):
+            event.ignore()
+            return
+
+        from_idx = pinned_group.indexOfChild(dragged)
+        indicator = self.dropIndicatorPosition()
+        if target is pinned_group:
+            insert_idx = (
+                0
+                if indicator == QAbstractItemView.DropIndicatorPosition.AboveItem
+                else pinned_group.childCount()
+            )
+        else:
+            target_idx = pinned_group.indexOfChild(target)
+            if indicator == QAbstractItemView.DropIndicatorPosition.AboveItem:
+                insert_idx = target_idx
+            elif indicator == QAbstractItemView.DropIndicatorPosition.BelowItem:
+                insert_idx = target_idx + 1
+            else:
+                rect = self.visualItemRect(target)
+                insert_idx = target_idx if drop_point.y() < rect.center().y() else target_idx + 1
+
+        keys = [
+            str(pinned_group.child(i).data(0, _ROLE_PROJECT_KEY))
+            for i in range(pinned_group.childCount())
+        ]
+        reordered = _compute_reordered_keys(keys, from_idx, insert_idx)
+        event.ignore()
+        if reordered is not None:
+            self.pinned_reordered.emit(reordered)
 
 
 class PortfolioItemDelegate(QStyledItemDelegate):
@@ -211,9 +348,12 @@ class PortfolioPanel(QFrame):
 
     project_selected = Signal(str)  # project key
     refresh_requested = Signal()
+    init_project_requested = Signal()
+    clone_project_requested = Signal()
     add_root_requested = Signal()
     manage_settings_requested = Signal()
     pin_toggled = Signal(str, bool)  # project key, new pinned state
+    pinned_reordered = Signal(list)  # list[str] of normalized pinned keys
     category_reassigned = Signal(str, str)  # project key, new category label
     hide_requested = Signal(str)  # project key
     quick_open_requested = Signal(str, str)  # project key, "editor" | "terminal" | "explorer"
@@ -232,7 +372,6 @@ class PortfolioPanel(QFrame):
         self._projects: list[ProjectEntry] = []
         self._categories: list[CategoryDef] = []
         self._summaries: dict[str, RepoSummary] = {}
-        self._recent_keys: list[str] = []
         self._selected_key: str | None = None
         self._collapsed: set[str] = set()
         self._active_filter = "all"
@@ -256,9 +395,15 @@ class PortfolioPanel(QFrame):
         header_row.addWidget(self._refresh_btn)
 
         self._add_btn = QPushButton("+")
-        self._add_btn.setToolTip("新增工作區根目錄或手動加入專案")
+        self._add_btn.setProperty("variant", "primary")
+        self._add_btn.setToolTip("建立新專案、Clone GitHub 倉庫或新增工作區根目錄")
         self._add_btn.setFixedWidth(34)
-        self._add_btn.clicked.connect(self.add_root_requested.emit)
+        add_menu = QMenu(self._add_btn)
+        add_menu.addAction("✨ 新建專案 (Init Wizard)", self.init_project_requested.emit)
+        add_menu.addAction("📥 Clone GitHub 專案", self.clone_project_requested.emit)
+        add_menu.addSeparator()
+        add_menu.addAction("📁 新增工作區根目錄", self.add_root_requested.emit)
+        self._add_btn.setMenu(add_menu)
         header_row.addWidget(self._add_btn)
         layout.addLayout(header_row)
 
@@ -266,7 +411,9 @@ class PortfolioPanel(QFrame):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("搜尋專案名稱、分類或技術棧… (Ctrl+K)")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(lambda _text: self._rebuild_tree())
+        self.search_input.textChanged.connect(
+            lambda _text: self._rebuild_tree(preserve_scroll=False)
+        )
         layout.addWidget(self.search_input)
 
         # Filter chips
@@ -314,7 +461,7 @@ class PortfolioPanel(QFrame):
         layout.addWidget(self._empty_box)
 
         # Category + Project tree with theme-aware semantic color delegate
-        self.tree = QTreeWidget()
+        self.tree = PortfolioTreeWidget()
         self.tree.setObjectName("portfolioTree")
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(12)
@@ -328,6 +475,7 @@ class PortfolioPanel(QFrame):
         self.tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.tree.itemCollapsed.connect(self._on_group_toggled)
         self.tree.itemExpanded.connect(self._on_group_toggled)
+        self.tree.pinned_reordered.connect(self.pinned_reordered.emit)
         layout.addWidget(self.tree, 1)
 
         # Footer
@@ -360,29 +508,31 @@ class PortfolioPanel(QFrame):
         *,
         root_count: int,
         selected_key: str | None = None,
-        recent_keys: Sequence[str] = (),
+        preserve_scroll: bool = True,
     ) -> None:
         self._projects = list(projects)
         self._categories = list(categories)
-        self._recent_keys = list(recent_keys)
         if selected_key is not None:
             self._selected_key = selected_key
         self._footer_label.setText(f"{root_count} roots · {len(self._projects)} projects")
         self._empty_box.setVisible(len(self._projects) == 0)
         self.tree.setVisible(len(self._projects) > 0)
         self._update_filter_counts()
-        self._rebuild_tree()
+        self._rebuild_tree(preserve_scroll=preserve_scroll)
 
     def update_project_summary(self, project_key: str, summary: RepoSummary) -> None:
         self._summaries[project_key] = summary
         self._update_filter_counts()
         if self._active_filter in ("dirty", "sync"):
-            self._rebuild_tree()
+            self._rebuild_tree(preserve_scroll=True)
             return
         self._update_item_data(project_key, summary)
 
-    def select_project_key(self, project_key: str) -> None:
+    def select_project_key(self, project_key: str, *, ensure_visible: bool = True) -> None:
         self._selected_key = project_key
+        vbar = self.tree.verticalScrollBar()
+        saved_scroll = vbar.value()
+        was_rebuilding = self._rebuilding
         self._rebuilding = True
         try:
             for top_idx in range(self.tree.topLevelItemCount()):
@@ -393,9 +543,49 @@ class PortfolioPanel(QFrame):
                     item = group.child(child_idx)
                     if item is not None and item.data(0, _ROLE_PROJECT_KEY) == project_key:
                         self.tree.setCurrentItem(item)
+                        if not ensure_visible:
+                            vbar.setValue(min(saved_scroll, vbar.maximum()))
                         return
         finally:
-            self._rebuilding = False
+            self._rebuilding = was_rebuilding
+
+    def pinned_project_keys(self) -> list[str]:
+        """Return currently displayed pinned project keys in display order."""
+        group = self.tree._pinned_group()
+        if group is None:
+            return []
+        return [
+            str(group.child(idx).data(0, _ROLE_PROJECT_KEY)) for idx in range(group.childCount())
+        ]
+
+    def move_pinned_project(self, project_key: str, direction: str) -> bool:
+        """Move a pinned project (`up`, `down`, `top`, `bottom`) and emit `pinned_reordered`."""
+        keys = self.pinned_project_keys()
+        if len(keys) < 2 or project_key not in keys:
+            return False
+        idx = keys.index(project_key)
+        if direction == "up":
+            reordered = _compute_reordered_keys(keys, idx, idx - 1)
+        elif direction == "down":
+            reordered = _compute_reordered_keys(keys, idx, idx + 2)
+        elif direction == "top":
+            reordered = _compute_reordered_keys(keys, idx, 0)
+        elif direction == "bottom":
+            reordered = _compute_reordered_keys(keys, idx, len(keys))
+        else:
+            return False
+        if reordered is None:
+            return False
+        self.pinned_reordered.emit(reordered)
+        return True
+
+    def reorder_pinned_drop(self, from_index: int, insert_index: int) -> bool:
+        """Apply a drag-drop reorder within the PINNED group and emit `pinned_reordered`."""
+        reordered = _compute_reordered_keys(self.pinned_project_keys(), from_index, insert_index)
+        if reordered is None:
+            return False
+        self.pinned_reordered.emit(reordered)
+        return True
 
     def set_filter(self, filter_key: str) -> None:
         """Select a portfolio filter chip (`all`, `dirty`, `sync`, or `pinned`)."""
@@ -406,7 +596,7 @@ class PortfolioPanel(QFrame):
 
     def _set_filter(self, filter_key: str) -> None:
         self._active_filter = filter_key
-        self._rebuild_tree()
+        self._rebuild_tree(preserve_scroll=False)
 
     def _matches_filter(self, entry: ProjectEntry) -> bool:
         summary = self._summaries.get(entry.key)
@@ -457,7 +647,9 @@ class PortfolioPanel(QFrame):
                     item.setData(0, _ROLE_SUMMARY, summary)
         self.tree.viewport().update()
 
-    def _rebuild_tree(self) -> None:
+    def _rebuild_tree(self, *, preserve_scroll: bool = True) -> None:
+        vbar = self.tree.verticalScrollBar()
+        saved_scroll = vbar.value() if preserve_scroll else 0
         self._rebuilding = True
         try:
             self.tree.clear()
@@ -465,19 +657,11 @@ class PortfolioPanel(QFrame):
 
             pinned = [p for p in filtered if p.pinned]
             if pinned:
-                self._add_group("PINNED", f"📌 PINNED ({len(pinned)})", pinned)
-
-            shown_recent: set[str] = set()
-            if self._active_filter == "all" and not self.search_input.text().strip():
-                by_key = {p.key: p for p in filtered if not p.pinned}
-                recent_entries = [by_key[k] for k in self._recent_keys if k in by_key][:5]
-                if recent_entries:
-                    self._add_group("RECENT", f"🕒 RECENT ({len(recent_entries)})", recent_entries)
-                    shown_recent = {p.key for p in recent_entries}
+                self._add_group(_PINNED_GROUP_ID, f"📌 PINNED ({len(pinned)})", pinned)
 
             by_cat: dict[str, list[ProjectEntry]] = {}
             for entry in filtered:
-                if entry.pinned or entry.key in shown_recent:
+                if entry.pinned:
                     continue
                 by_cat.setdefault(entry.category, []).append(entry)
 
@@ -488,26 +672,43 @@ class PortfolioPanel(QFrame):
                 items = by_cat.get(label)
                 if not items:
                     continue
+                items.sort(key=lambda e: e.name.casefold())
                 self._add_group(label, f"{label} ({len(items)})", items)
 
+            # Force synchronous item layout so scrollbar maximum reflects all rebuilt rows
+            self.tree.doItemsLayout()
             if self._selected_key:
-                self.select_project_key(self._selected_key)
+                self.select_project_key(self._selected_key, ensure_visible=not preserve_scroll)
+            if preserve_scroll:
+                vbar.setValue(min(saved_scroll, vbar.maximum()))
         finally:
             self._rebuilding = False
 
     def _add_group(self, group_id: str, title: str, entries: Sequence[ProjectEntry]) -> None:
+        is_pinned_group = group_id == _PINNED_GROUP_ID
         group_item = QTreeWidgetItem([title])
-        group_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        group_flags = Qt.ItemFlag.ItemIsEnabled
+        if is_pinned_group and len(entries) >= 2:
+            group_flags |= Qt.ItemFlag.ItemIsDropEnabled
+            group_item.setToolTip(0, "拖曳置頂專案即可調整順序，或右鍵選擇上移／下移")
+        group_item.setFlags(group_flags)
         group_item.setData(0, _ROLE_CATEGORY_LABEL, group_id)
         self.tree.addTopLevelItem(group_item)
 
         for entry in entries:
             child = QTreeWidgetItem([entry.name])
+            child_flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            if is_pinned_group and len(entries) >= 2:
+                child_flags |= Qt.ItemFlag.ItemIsDragEnabled
+            child.setFlags(child_flags)
             child.setData(0, _ROLE_PROJECT_KEY, entry.key)
             child.setData(0, _ROLE_ENTRY, entry)
             if entry.key in self._summaries:
                 child.setData(0, _ROLE_SUMMARY, self._summaries[entry.key])
-            child.setToolTip(0, f"{entry.path}\nCategory: {entry.category}")
+            tip = f"{entry.path}\nCategory: {entry.category}"
+            if is_pinned_group and len(entries) >= 2:
+                tip += "\n提示：可直接拖曳或右鍵調整置頂順序"
+            child.setToolTip(0, tip)
             group_item.addChild(child)
 
         group_item.setExpanded(group_id not in self._collapsed)
@@ -549,6 +750,32 @@ class PortfolioPanel(QFrame):
         menu = QMenu(self)
         pin_label = "取消置頂 (Unpin)" if entry.pinned else "置頂 (Pin)"
         menu.addAction(pin_label, lambda: self.pin_toggled.emit(key, not entry.pinned))
+
+        if entry.pinned:
+            pinned_keys = self.pinned_project_keys()
+            if len(pinned_keys) >= 2 and key in pinned_keys:
+                pin_idx = pinned_keys.index(key)
+                up_act = menu.addAction(
+                    "↑ 上移置頂項目",
+                    lambda: self.move_pinned_project(key, "up"),
+                )
+                up_act.setEnabled(pin_idx > 0)
+                down_act = menu.addAction(
+                    "↓ 下移置頂項目",
+                    lambda: self.move_pinned_project(key, "down"),
+                )
+                down_act.setEnabled(pin_idx < len(pinned_keys) - 1)
+                top_act = menu.addAction(
+                    "⤒ 移至置頂最前",
+                    lambda: self.move_pinned_project(key, "top"),
+                )
+                top_act.setEnabled(pin_idx > 0)
+                bottom_act = menu.addAction(
+                    "⤓ 移至置頂最後",
+                    lambda: self.move_pinned_project(key, "bottom"),
+                )
+                bottom_act.setEnabled(pin_idx < len(pinned_keys) - 1)
+            menu.addSeparator()
 
         move_menu = menu.addMenu("移動至分類…")
         labels = sorted(

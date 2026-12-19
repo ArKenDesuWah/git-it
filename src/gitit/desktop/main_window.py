@@ -33,8 +33,15 @@ from PySide6.QtWidgets import (
 from gitit.config import ConfigSnapshot, load_config
 from gitit.desktop.changes_view import ChangesView
 from gitit.desktop.dialogs import PublishOptions, PublishRepoDialog, WorkspaceRootDialog
+from gitit.desktop.files_view import FilesView
 from gitit.desktop.history_view import HistoryFilter, HistoryView
+from gitit.desktop.m2_dialogs import (
+    GitHubCloneDialog,
+    GlobalUvToolsDialog,
+    ProjectInitWizardDialog,
+)
 from gitit.desktop.portfolio_panel import PortfolioPanel
+from gitit.desktop.scripts_env_view import ScriptsEnvView
 from gitit.desktop.settings_dialog import SettingsDialog
 from gitit.desktop.workers import TaskRunner
 from gitit.git_ops import (
@@ -50,9 +57,12 @@ from gitit.git_ops import (
 from gitit.github_api import GitHubClient
 from gitit.platform.launcher import (
     LaunchResult,
+    open_file_in_editor,
     open_in_editor,
     open_in_explorer,
     open_in_terminal,
+    reveal_in_explorer,
+    run_command_in_terminal,
 )
 from gitit.theme import (
     WORKBENCH_DARK,
@@ -70,13 +80,16 @@ from gitit.workspace import (
     TerminalProfile,
     ToolsConfig,
     WorkspaceConfig,
+    apply_config_to_projects,
     detect_stack_tags,
     discover_workspace,
     list_effective_categories,
     load_workspace_config,
     normalize_project_key,
     record_recent_project,
+    reorder_pinned_projects,
     save_workspace_config,
+    set_project_pinned,
 )
 
 
@@ -207,6 +220,12 @@ class DevManagerWindow(QMainWindow):
         top_layout.addWidget(self._breadcrumb_label)
         top_layout.addStretch(1)
 
+        self._uv_tools_btn = QPushButton("uv Tools")
+        self._uv_tools_btn.setProperty("variant", "accentSoft")
+        self._uv_tools_btn.setToolTip("檢視、升級或移除全域 uv tool 工具")
+        self._uv_tools_btn.clicked.connect(self.open_uv_tools_manager)
+        top_layout.addWidget(self._uv_tools_btn)
+
         self._theme_toggle_btn = QPushButton("Dark Theme")
         self._theme_toggle_btn.clicked.connect(self.toggle_builtin_theme)
         top_layout.addWidget(self._theme_toggle_btn)
@@ -269,9 +288,12 @@ class DevManagerWindow(QMainWindow):
         self.portfolio_panel.set_collapsed_categories(self._config.ui_state.collapsed_categories)
         self.portfolio_panel.project_selected.connect(self._on_portfolio_project_selected)
         self.portfolio_panel.refresh_requested.connect(self.refresh_all)
+        self.portfolio_panel.init_project_requested.connect(self.open_init_wizard)
+        self.portfolio_panel.clone_project_requested.connect(self.open_clone_dialog)
         self.portfolio_panel.add_root_requested.connect(self._quick_add_root)
         self.portfolio_panel.manage_settings_requested.connect(self.open_settings)
         self.portfolio_panel.pin_toggled.connect(self._on_pin_toggled)
+        self.portfolio_panel.pinned_reordered.connect(self._on_pinned_reordered)
         self.portfolio_panel.category_reassigned.connect(self._on_category_reassigned)
         self.portfolio_panel.hide_requested.connect(self._on_hide_requested)
         self.portfolio_panel.quick_open_requested.connect(self._on_quick_open_for_key)
@@ -367,18 +389,44 @@ class DevManagerWindow(QMainWindow):
         self._body_stack.addWidget(empty_page)
 
         self.tabs = QTabWidget()
+        self._changes_stack = QStackedWidget()
+        self._non_git_changes_label = QLabel(
+            "此專案目前不是 Git 倉庫；可直接切換至 Files 或 Scripts & Env 分頁。"
+        )
+        self._non_git_changes_label.setObjectName("mutedText")
+        self._non_git_changes_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.changes_view = ChangesView(self._tokens)
         self.changes_view.file_selected.connect(self._on_changed_file_selected)
         self.changes_view.commit_requested.connect(self._on_commit_requested)
         self.changes_view.ignore_requested.connect(self._on_ignore_requested)
+        self._changes_stack.addWidget(self._non_git_changes_label)
+        self._changes_stack.addWidget(self.changes_view)
 
+        self._history_stack = QStackedWidget()
+        self._non_git_history_label = QLabel("此專案目前不是 Git 倉庫，尚無 Commit 歷史紀錄。")
+        self._non_git_history_label.setObjectName("mutedText")
+        self._non_git_history_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.history_view = HistoryView(self._tokens)
         self.history_view.filter_changed.connect(self._on_history_filter_changed)
         self.history_view.commit_selected.connect(self._on_commit_selected)
         self.history_view.load_diff_requested.connect(self._on_load_commit_diff)
+        self._history_stack.addWidget(self._non_git_history_label)
+        self._history_stack.addWidget(self.history_view)
 
-        self.tabs.addTab(self.changes_view, "Changes")
-        self.tabs.addTab(self.history_view, "History")
+        self.files_view = FilesView()
+        self.files_view.open_file_requested.connect(self._on_open_file_in_editor)
+        self.files_view.reveal_path_requested.connect(self._on_reveal_in_explorer)
+
+        self.scripts_env_view = ScriptsEnvView()
+        self.scripts_env_view.run_in_terminal_requested.connect(self._on_run_script_in_terminal)
+        self.scripts_env_view.status_message.connect(
+            lambda msg, tone: self.show_banner(msg, tone=tone)
+        )
+
+        self.tabs.addTab(self._changes_stack, "Changes")
+        self.tabs.addTab(self._history_stack, "History")
+        self.tabs.addTab(self.files_view, "Files")
+        self.tabs.addTab(self.scripts_env_view, "Scripts && Env")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self._body_stack.addWidget(self.tabs)
 
@@ -534,9 +582,14 @@ class DevManagerWindow(QMainWindow):
 
     def refresh_all(self) -> None:
         current_path = self._active_project.path if self._active_project else None
-        self.refresh_portfolio(select_path=current_path)
+        self.refresh_portfolio(select_path=current_path, preserve_scroll=True)
 
-    def refresh_portfolio(self, *, select_path: Path | None = None) -> None:
+    def refresh_portfolio(
+        self,
+        *,
+        select_path: Path | None = None,
+        preserve_scroll: bool = False,
+    ) -> None:
         self._portfolio_gen += 1
         gen = self._portfolio_gen
 
@@ -575,13 +628,12 @@ class DevManagerWindow(QMainWindow):
         if target_key is None and self._projects:
             target_key = self._projects[0].key
 
-        recent_keys = [normalize_project_key(p) for p in self._config.ui_state.recent_projects]
         self.portfolio_panel.set_portfolio(
             self._projects,
             categories,
             root_count=len(self._config.roots),
             selected_key=target_key,
-            recent_keys=recent_keys,
+            preserve_scroll=preserve_scroll,
         )
 
         if target_key is not None:
@@ -623,12 +675,12 @@ class DevManagerWindow(QMainWindow):
             self.changes_view.clear_composer(reset_type=True)
             self.changes_view.clear_diff_preview()
             self.history_view.clear_detail()
+            self.files_view.set_project(entry.path)
+            self.scripts_env_view.set_project(entry.path)
         self._config = replace(
             self._config,
             ui_state=replace(self._config.ui_state, last_selected_project=str(entry.path)),
         )
-        if previous_key is not None and previous_key != entry.key:
-            self._config = record_recent_project(self._config, entry.path)
         self._breadcrumb_label.setText(str(entry.path))
         self._project_title.setText(entry.name)
         if entry.stack_tags:
@@ -714,13 +766,19 @@ class DevManagerWindow(QMainWindow):
 
         if not snapshot.summary.is_repo:
             self._git_meta_label.setText(
-                "非 Git 倉庫（可使用上方按鈕快速開啟編輯器、終端機或資料夾）"
+                "非 Git 倉庫（可使用 Files / Scripts & Env 與上方快速開啟工具）"
             )
-            proj_name = self._active_project.name if self._active_project else ""
-            self._empty_workbench_label.setText(f"「{proj_name}」目前不是 Git 倉庫。")
-            self._body_stack.setCurrentIndex(0)
+            self.tabs.setTabText(0, "Changes")
+            self._changes_stack.setCurrentIndex(0)
+            self._history_stack.setCurrentIndex(0)
+            self._body_stack.setCurrentIndex(1)
+            if self.tabs.currentIndex() in (0, 1):
+                self.tabs.setCurrentIndex(2)
             self._update_header_actions()
             return
+
+        self._changes_stack.setCurrentIndex(1)
+        self._history_stack.setCurrentIndex(1)
 
         s = snapshot.summary
         branch_text = s.branch or ("(no commits)" if not s.has_commits else "detached HEAD")
@@ -1142,12 +1200,62 @@ class DevManagerWindow(QMainWindow):
         elif res.error:
             self.show_banner(res.error, tone="error")
 
+    def _apply_portfolio_config_in_place(self, *, update_active_header: bool = False) -> None:
+        """Re-apply overrides & ordering to the sidebar immediately without jumping scroll."""
+        previous_active_key = self._active_project.key if self._active_project else None
+        self._projects = list(apply_config_to_projects(self._projects, self._config))
+        self._projects_by_key = {p.key: p for p in self._projects}
+        categories = list_effective_categories(self._config, self._projects)
+
+        if previous_active_key is not None and previous_active_key in self._projects_by_key:
+            self._active_project = self._projects_by_key[previous_active_key]
+            target_key: str | None = previous_active_key
+            switched_project = False
+        elif self._projects:
+            self._active_project = self._projects[0]
+            target_key = self._active_project.key
+            switched_project = True
+        else:
+            self._active_project = None
+            target_key = None
+            switched_project = True
+
+        self.portfolio_panel.set_portfolio(
+            self._projects,
+            categories,
+            root_count=len(self._config.roots),
+            selected_key=target_key,
+            preserve_scroll=not switched_project,
+        )
+
+        if switched_project:
+            if self._active_project is not None:
+                self._select_project(self._active_project)
+            else:
+                self._active_summary = None
+                self._body_stack.setCurrentIndex(0)
+                self._update_header_actions()
+            return
+
+        if update_active_header and self._active_project is not None and self._active_summary:
+            s = self._active_summary
+            if s.is_repo:
+                branch_text = s.branch or ("(no commits)" if not s.has_commits else "detached HEAD")
+                fallback_remote = "origin (未設定 upstream)" if s.has_remote else "無遠端 origin"
+                remote_text = s.upstream or fallback_remote
+                sync_text = f"↑{s.ahead} ↓{s.behind}" if s.upstream else ""
+                parts = [f"⎇ {branch_text}", remote_text]
+                if sync_text:
+                    parts.append(sync_text)
+                parts.append(f"Category: {self._active_project.category}")
+                self._git_meta_label.setText("  ·  ".join(parts))
+
     def _update_project_override(
         self,
         project_key: str,
         *,
         extra_category: str | None = None,
-        refresh_selected: bool = True,
+        update_active_header: bool = False,
         **changes: Any,
     ) -> None:
         overrides = dict(self._config.project_overrides)
@@ -1160,29 +1268,83 @@ class DevManagerWindow(QMainWindow):
 
         self._config = replace(self._config, categories=tuple(cats), project_overrides=overrides)
         self._persist_config()
-        if refresh_selected:
-            self.refresh_all()
-        else:
-            self.refresh_portfolio()
+        self._apply_portfolio_config_in_place(update_active_header=update_active_header)
 
     def _on_pin_toggled(self, project_key: str, pinned: bool) -> None:
-        self._update_project_override(project_key, pinned=pinned)
+        self._config = set_project_pinned(self._config, project_key, pinned)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+
+    def _on_pinned_reordered(self, ordered_keys: list[str]) -> None:
+        self._config = reorder_pinned_projects(self._config, ordered_keys)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
 
     def _on_category_reassigned(self, project_key: str, category_label: str) -> None:
         self._update_project_override(
             project_key,
             extra_category=category_label,
+            update_active_header=True,
             category=category_label,
         )
 
     def _on_hide_requested(self, project_key: str) -> None:
-        self._update_project_override(project_key, refresh_selected=False, hidden=True)
+        self._update_project_override(project_key, hidden=True)
 
     def _on_collapsed_changed(self, collapsed: list[str]) -> None:
         self._config = replace(
             self._config,
             ui_state=replace(self._config.ui_state, collapsed_categories=tuple(collapsed)),
         )
+
+    def _default_parent_for_new_project(self) -> Path | None:
+        if self._active_project is not None and self._active_project.path.parent.is_dir():
+            return self._active_project.path.parent
+        if self._config.roots:
+            first_root = Path(self._config.roots[0].path).expanduser()
+            if first_root.is_dir():
+                return first_root
+        return None
+
+    def open_init_wizard(self) -> None:
+        dlg = ProjectInitWizardDialog(
+            default_parent_dir=self._default_parent_for_new_project(),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.created_dir is not None:
+            self.show_banner(f"已建立新專案：{dlg.created_dir}", tone="success")
+            self.refresh_portfolio(select_path=dlg.created_dir)
+
+    def open_clone_dialog(self) -> None:
+        dlg = GitHubCloneDialog(
+            default_parent_dir=self._default_parent_for_new_project(),
+            github_client=self._github_client,
+            git_factory=self._git_factory,
+            config_loader=self._config_loader,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.cloned_dir is not None:
+            self.show_banner(f"已完成 Clone：{dlg.cloned_dir}", tone="success")
+            self.refresh_portfolio(select_path=dlg.cloned_dir)
+
+    def open_uv_tools_manager(self) -> None:
+        dlg = GlobalUvToolsDialog(parent=self)
+        dlg.exec()
+
+    def _on_open_file_in_editor(self, file_path: Path) -> None:
+        res = open_file_in_editor(file_path, self._config.tools)
+        if not res.ok and res.error:
+            self.show_banner(res.error, tone="error")
+
+    def _on_reveal_in_explorer(self, target_path: Path) -> None:
+        res = reveal_in_explorer(target_path)
+        if not res.ok and res.error:
+            self.show_banner(res.error, tone="error")
+
+    def _on_run_script_in_terminal(self, target_dir: Path, command: list[str]) -> None:
+        res = run_command_in_terminal(target_dir, command, self._config.tools)
+        if not res.ok and res.error:
+            self.show_banner(res.error, tone="error")
 
     def _quick_add_root(self) -> None:
         dlg = WorkspaceRootDialog(parent=self)
@@ -1304,6 +1466,8 @@ class DevManagerWindow(QMainWindow):
     def closeEvent(self, event: Any) -> None:  # noqa: N802 (Qt override)
         self._focus_timer.stop()
         self._busy_delay_timer.stop()
+        self.files_view.shutdown()
+        self.scripts_env_view.shutdown()
         self._persist_config()
         self._runner.wait_for_done(2000)
         super().closeEvent(event)

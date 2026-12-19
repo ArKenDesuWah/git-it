@@ -357,3 +357,73 @@ def test_silent_refresh_preserves_user_checks_and_selected_file(
     assert current_file.path == "other.py"
 
     window.close()
+
+
+def test_pinning_preserves_scroll_reorders_pinned_and_clicks_do_not_create_recent(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "projects"
+    repos: list[Path] = []
+    for idx in range(20):
+        proj = ws_root / "cat" / f"proj-{idx:02d}"
+        proj.mkdir(parents=True)
+        (proj / "pyproject.toml").write_text("[project]\nname='p'\n", encoding="utf-8")
+        repos.append(proj)
+
+    cfg_path = tmp_path / "workspace.json"
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
+    )
+    window = DevManagerWindow(config=cfg, config_path=cfg_path)
+    qtbot.addWidget(window)
+    window.resize(1200, 520)
+    window.show()
+    qtbot.wait(50)
+
+    # Clicking/selecting projects must NOT record them as "recent" or create a RECENT group
+    assert window.select_project_by_path(repos[1]) is True
+    assert window.select_project_by_path(repos[5]) is True
+    top_labels = [
+        window.portfolio_panel.tree.topLevelItem(i).text(0)
+        for i in range(window.portfolio_panel.tree.topLevelItemCount())
+    ]
+    assert all("RECENT" not in label for label in top_labels)
+
+    # Scroll down to the bottom of the portfolio tree before pinning a project
+    vbar = window.portfolio_panel.tree.verticalScrollBar()
+    assert vbar.maximum() > 0
+    vbar.setValue(vbar.maximum())
+    scrolled_before = vbar.value()
+    assert scrolled_before > 0
+
+    k15 = normalize_project_key(repos[15])
+    k16 = normalize_project_key(repos[16])
+    k17 = normalize_project_key(repos[17])
+
+    window.portfolio_panel.pin_toggled.emit(k15, True)
+    # Pinning must NOT jump the sidebar scroll position back to the top (0)
+    assert vbar.value() >= max(1, scrolled_before - 80)
+
+    window.portfolio_panel.pin_toggled.emit(k16, True)
+    window.portfolio_panel.pin_toggled.emit(k17, True)
+    assert window.portfolio_panel.pinned_project_keys() == [k15, k16, k17]
+
+    # Context-menu style Move Up / Move to Top
+    assert window.portfolio_panel.move_pinned_project(k17, "up") is True
+    assert window.portfolio_panel.pinned_project_keys() == [k15, k17, k16]
+
+    assert window.portfolio_panel.move_pinned_project(k16, "top") is True
+    assert window.portfolio_panel.pinned_project_keys() == [k16, k15, k17]
+
+    # Drag-and-drop reorder seam (move index 2 -> insert before index 0)
+    assert window.portfolio_panel.reorder_pinned_drop(2, 0) is True
+    assert window.portfolio_panel.pinned_project_keys() == [k17, k16, k15]
+
+    window.close()
+
+    # Persisted config preserves exact pinnedOrder and has no click-recorded recent_projects
+    saved, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    assert saved.ui_state.pinned_order == (k17, k16, k15)
+    assert saved.ui_state.recent_projects == ()
