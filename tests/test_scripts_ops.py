@@ -1,0 +1,85 @@
+"""Tests for cross-ecosystem project script discovery (`scripts_ops.py`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from gitit.scripts_ops import discover_project_scripts
+
+
+def test_discover_pyproject_scripts_custom_aliases_and_dev_shortcuts(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        """
+[project]
+name = "demo"
+version = "0.1.0"
+dependencies = []
+
+[project.scripts]
+demo-cli = "demo.cli:main"
+
+[project.gui-scripts]
+demo-app = "demo.gui:main"
+
+[dependency-groups]
+dev = ["pytest>=9.0", "ruff>=0.8", "pyinstaller>=6.0"]
+
+[tool.gitit.scripts]
+dev = "python -m demo --dev"
+build = ["uv", "build"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    packaging = tmp_path / "packaging"
+    packaging.mkdir()
+    (packaging / "demo.spec").write_text("# spec\n", encoding="utf-8")
+
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "release.py").write_text("print('ok')\n", encoding="utf-8")
+
+    found = {s.name: s for s in discover_project_scripts(tmp_path)}
+
+    assert found["dev"].command == ("uv", "run", "python", "-m", "demo", "--dev")
+    assert found["dev"].prefer_terminal is True
+    assert found["build"].command == ("uv", "build")
+    assert found["demo-cli"].command == ("uv", "run", "demo-cli")
+    assert found["demo-app"].command == ("uv", "run", "demo-app")
+    assert found["test"].command == ("uv", "run", "pytest", "-v")
+    assert found["lint"].command == ("uv", "run", "ruff", "check", ".")
+    assert found["format-check"].command == ("uv", "run", "ruff", "format", "--check", ".")
+    assert found["build:demo"].command == (
+        "uv",
+        "run",
+        "pyinstaller",
+        "--noconfirm",
+        "packaging/demo.spec",
+    )
+    assert found["scripts/release.py"].command == ("uv", "run", "python", "scripts/release.py")
+
+
+def test_discover_package_json_respects_pnpm_and_npm_lockfiles(tmp_path: Path) -> None:
+    npm_proj = tmp_path / "npm-app"
+    npm_proj.mkdir()
+    (npm_proj / "package.json").write_text(
+        json.dumps({"name": "npm-app", "scripts": {"dev": "vite", "build": "vite build"}}),
+        encoding="utf-8",
+    )
+    npm_scripts = {s.name: s for s in discover_project_scripts(npm_proj)}
+    assert npm_scripts["dev"].command == ("npm", "run", "dev")
+    assert npm_scripts["dev"].prefer_terminal is True
+    assert npm_scripts["build"].command == ("npm", "run", "build")
+    assert npm_scripts["build"].prefer_terminal is False
+
+    pnpm_proj = tmp_path / "pnpm-app"
+    pnpm_proj.mkdir()
+    (pnpm_proj / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+    (pnpm_proj / "package.json").write_text(
+        json.dumps({"name": "pnpm-app", "scripts": {"test": "vitest run"}}),
+        encoding="utf-8",
+    )
+    pnpm_scripts = {s.name: s for s in discover_project_scripts(pnpm_proj)}
+    assert pnpm_scripts["test"].command == ("pnpm", "run", "test")
+    assert pnpm_scripts["test"].source == "pnpm"

@@ -117,6 +117,7 @@ class UiState:
     last_selected_project: str | None = None
     collapsed_categories: tuple[str, ...] = ()
     recent_projects: tuple[str, ...] = ()
+    pinned_order: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -337,6 +338,122 @@ def record_recent_project(
     return replace(config, ui_state=replace(config.ui_state, recent_projects=updated))
 
 
+def set_project_pinned(
+    config: WorkspaceConfig,
+    project_key: str,
+    pinned: bool,
+) -> WorkspaceConfig:
+    """Pin or unpin a project while maintaining deterministic `pinned_order`."""
+    key = normalize_project_key(project_key)
+    overrides = dict(config.project_overrides)
+    existing = overrides.get(key, ProjectOverride())
+    overrides[key] = replace(existing, pinned=pinned)
+
+    deduped = list(
+        dict.fromkeys(
+            normalize_project_key(item) for item in config.ui_state.pinned_order if item.strip()
+        )
+    )
+    if pinned:
+        if key not in deduped:
+            deduped.append(key)
+    else:
+        deduped = [item for item in deduped if item != key]
+
+    return replace(
+        config,
+        project_overrides=overrides,
+        ui_state=replace(config.ui_state, pinned_order=tuple(deduped)),
+    )
+
+
+def reorder_pinned_projects(
+    config: WorkspaceConfig,
+    ordered_keys: Sequence[str],
+) -> WorkspaceConfig:
+    """Persist custom display order for pinned projects without losing hidden/offline pins."""
+    seen: set[str] = set()
+    merged: list[str] = []
+    for raw in ordered_keys:
+        if not raw.strip():
+            continue
+        key = normalize_project_key(raw)
+        if key not in seen:
+            seen.add(key)
+            merged.append(key)
+
+    for raw in config.ui_state.pinned_order:
+        if not raw.strip():
+            continue
+        key = normalize_project_key(raw)
+        if key not in seen and config.project_overrides.get(key, ProjectOverride()).pinned:
+            seen.add(key)
+            merged.append(key)
+
+    for raw_key, ov in sorted(config.project_overrides.items()):
+        key = normalize_project_key(raw_key)
+        if ov.pinned and key not in seen:
+            seen.add(key)
+            merged.append(key)
+
+    return replace(
+        config,
+        ui_state=replace(config.ui_state, pinned_order=tuple(merged)),
+    )
+
+
+def _sort_projects(entries: Sequence[ProjectEntry], config: WorkspaceConfig) -> list[ProjectEntry]:
+    cat_rank = {
+        cat.label: idx
+        for idx, cat in enumerate(
+            sorted(config.categories, key=lambda c: (c.order, c.label.casefold()))
+        )
+    }
+    pinned_rank = {
+        normalize_project_key(raw): idx
+        for idx, raw in enumerate(config.ui_state.pinned_order)
+        if raw.strip()
+    }
+    recent_rank = {
+        normalize_project_key(raw): idx for idx, raw in enumerate(config.ui_state.recent_projects)
+    }
+
+    return sorted(
+        entries,
+        key=lambda e: (
+            0 if e.pinned else 1,
+            pinned_rank.get(e.key, 10_000) if e.pinned else 0,
+            0 if (not e.pinned and e.key in recent_rank) else 1,
+            recent_rank.get(e.key, 10_000) if not e.pinned else 0,
+            cat_rank.get(e.category, 10_000),
+            e.category.casefold(),
+            e.name.casefold(),
+        ),
+    )
+
+
+def apply_config_to_projects(
+    projects: Sequence[ProjectEntry],
+    config: WorkspaceConfig,
+    *,
+    include_hidden: bool = False,
+) -> tuple[ProjectEntry, ...]:
+    """Re-apply overrides and ordering to discovered projects without rescanning disk."""
+    updated: list[ProjectEntry] = []
+    for entry in projects:
+        override = config.project_overrides.get(entry.key, ProjectOverride())
+        category = override.category or entry.detected_category or DEFAULT_CATEGORY
+        candidate = replace(
+            entry,
+            category=category,
+            pinned=override.pinned,
+            hidden=override.hidden,
+        )
+        if include_hidden or not candidate.hidden:
+            updated.append(candidate)
+    return tuple(_sort_projects(updated, config))
+
+
 def find_matching_projects(
     projects: Sequence[ProjectEntry],
     query: str,
@@ -441,27 +558,8 @@ def discover_workspace(
         )
 
     entries = [entry for entry in discovered.values() if include_hidden or not entry.hidden]
-    cat_rank = {
-        cat.label: idx
-        for idx, cat in enumerate(
-            sorted(config.categories, key=lambda c: (c.order, c.label.casefold()))
-        )
-    }
-    recent_rank = {
-        normalize_project_key(raw): idx for idx, raw in enumerate(config.ui_state.recent_projects)
-    }
-
-    entries.sort(
-        key=lambda e: (
-            0 if e.pinned else 1,
-            0 if e.key in recent_rank else 1,
-            recent_rank.get(e.key, 10_000),
-            cat_rank.get(e.category, 10_000),
-            e.category.casefold(),
-            e.name.casefold(),
-        )
-    )
-    return WorkspaceScanResult(projects=tuple(entries), warnings=tuple(warnings))
+    sorted_entries = _sort_projects(entries, config)
+    return WorkspaceScanResult(projects=tuple(sorted_entries), warnings=tuple(warnings))
 
 
 def _str_tuple(raw: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
@@ -576,6 +674,12 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
         last_selected_project=clean_last,
         collapsed_categories=_str_list_allow_empty(raw_ui.get("collapsedCategories"), ()),
         recent_projects=_str_list_allow_empty(raw_ui.get("recentProjects"), ()),
+        pinned_order=tuple(
+            dict.fromkeys(
+                normalize_project_key(item)
+                for item in _str_list_allow_empty(raw_ui.get("pinnedOrder"), ())
+            )
+        ),
     )
 
     return WorkspaceConfig(
@@ -635,6 +739,7 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
             "lastSelectedProject": config.ui_state.last_selected_project,
             "collapsedCategories": list(config.ui_state.collapsed_categories),
             "recentProjects": list(config.ui_state.recent_projects),
+            "pinnedOrder": list(config.ui_state.pinned_order),
         },
     }
 

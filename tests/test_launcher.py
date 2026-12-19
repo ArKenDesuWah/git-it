@@ -7,11 +7,14 @@ from typing import Any
 
 from gitit.platform.launcher import (
     expand_command_template,
+    open_file_in_editor,
     open_in_cmd,
     open_in_editor,
     open_in_explorer,
     open_in_pwsh,
     open_in_terminal,
+    reveal_in_explorer,
+    run_command_in_terminal,
 )
 from gitit.workspace import TerminalProfile, ToolsConfig
 
@@ -112,3 +115,29 @@ def test_open_in_terminal_dispatches_explicit_and_default_profiles(tmp_path: Pat
     )
     assert launched[0] == ["cmd.exe", "/k"]
     assert launched[1] == ["wt", "-d", str(tmp_path)]
+
+
+def test_run_command_in_terminal_and_file_helpers(tmp_path: Path) -> None:
+    launched: list[list[str]] = []
+
+    def fake_popen(cmd: list[str], **_kwargs: Any) -> object:
+        launched.append(cmd)
+        return object()
+
+    res_cmd = run_command_in_terminal(
+        tmp_path,
+        ["uv", "run", "pytest"],
+        profile=TerminalProfile.CMD,
+        popen=fake_popen,
+        which=lambda _e: None,
+    )
+    assert res_cmd.ok is True
+    assert launched[0][:2] == ["cmd.exe", "/k"]
+    assert "uv run pytest" in launched[0][2]
+
+    sample_file = tmp_path / "demo.py"
+    sample_file.write_text("print(1)\n", encoding="utf-8")
+    assert open_file_in_editor(sample_file, popen=fake_popen, which=lambda _e: None).ok is True
+    assert launched[1] == ["code", str(sample_file)]
+    assert reveal_in_explorer(sample_file, popen=fake_popen, platform="win32").ok is True
+    assert launched[2] == ["explorer", "/select,", str(sample_file)]

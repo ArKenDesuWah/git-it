@@ -1,0 +1,80 @@
+"""Tests for read-only project file browser and safe text/image/binary preview."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from gitit.file_browser import (
+    PreviewKind,
+    find_files,
+    format_file_size,
+    list_directory,
+    read_file_preview,
+)
+
+
+def test_list_directory_filters_hidden_and_sorts_dirs_first(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# hi\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+    visible = list_directory(tmp_path, show_hidden=False)
+    assert [(n.name, n.is_dir) for n in visible] == [
+        ("docs", True),
+        ("src", True),
+        ("app.py", False),
+        ("README.md", False),
+    ]
+
+    with_hidden = list_directory(tmp_path, show_hidden=True)
+    names = {n.name for n in with_hidden}
+    assert {".venv", "node_modules", ".env"}.issubset(names)
+
+
+def test_find_files_skips_git_internals_and_matches_substrings(tmp_path: Path) -> None:
+    (tmp_path / ".git" / "objects").mkdir(parents=True)
+    (tmp_path / ".git" / "objects" / "target.txt").write_text("obj", encoding="utf-8")
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "src" / "pkg" / "target_mod.py").write_text("x = 1\n", encoding="utf-8")
+
+    hits = find_files(tmp_path, "target", show_hidden=True)
+    assert [h.rel_path for h in hits] == ["src/pkg/target_mod.py"]
+
+
+def test_read_file_preview_handles_text_image_binary_truncation_and_traversal(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret", encoding="utf-8")
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "hello.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    (proj / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (proj / "data.bin").write_bytes(b"\x00\x01\x02\x03")
+    (proj / "large.txt").write_text("x" * 1024, encoding="utf-8")
+
+    txt = read_file_preview(proj, "hello.py")
+    assert txt.kind == PreviewKind.TEXT
+    assert txt.line_count == 3
+    assert "a = 1" in txt.content
+
+    img = read_file_preview(proj, "logo.png")
+    assert img.kind == PreviewKind.IMAGE
+
+    binary = read_file_preview(proj, "data.bin")
+    assert binary.kind == PreviewKind.BINARY
+
+    trunc = read_file_preview(proj, "large.txt", max_bytes=128)
+    assert trunc.kind == PreviewKind.TEXT
+    assert trunc.is_truncated is True
+
+    escaped = read_file_preview(proj, "../secret.txt")
+    assert escaped.kind == PreviewKind.ERROR
+
+    assert format_file_size(500) == "500 B"
+    assert format_file_size(2048) == "2.0 KB"

@@ -217,6 +217,143 @@ def open_in_terminal(
     return open_in_wt(target_dir, cfg, popen=popen, which=which)
 
 
+def open_file_in_editor(
+    file_path: Path,
+    tools: ToolsConfig | None = None,
+    *,
+    popen: Callable[..., object] = subprocess.Popen,
+    which: Callable[[str], str | None] = shutil.which,
+) -> LaunchResult:
+    """Open a specific file in the configured editor (default: VS Code)."""
+    if not file_path.is_file():
+        return LaunchResult(ok=False, error=f"目標檔案不存在：{file_path}")
+    cfg = tools or ToolsConfig()
+    expanded = expand_command_template(cfg.editor_command, file_path)
+    if not expanded:
+        return LaunchResult(ok=False, error="尚未設定編輯器指令。")
+    cmd = _resolve_executable(expanded, which=which)
+    try:
+        popen(cmd, cwd=file_path.parent)
+    except FileNotFoundError:
+        return LaunchResult(
+            ok=False,
+            command=tuple(cmd),
+            error=f"找不到執行檔 '{expanded[0]}'，請確認已安裝或至 Settings 調整指令。",
+        )
+    except OSError as exc:
+        return LaunchResult(ok=False, command=tuple(cmd), error=f"無法啟動 '{expanded[0]}'：{exc}")
+    return LaunchResult(ok=True, command=tuple(cmd))
+
+
+def reveal_in_explorer(
+    target_path: Path,
+    *,
+    popen: Callable[..., object] = subprocess.Popen,
+    platform: str | None = None,
+) -> LaunchResult:
+    """Open Explorer highlighting `target_path` if it is a file, or opening it if a directory."""
+    if target_path.is_dir():
+        return open_in_explorer(target_path, popen=popen, platform=platform)
+    if not target_path.is_file():
+        return LaunchResult(ok=False, error=f"目標路徑不存在：{target_path}")
+
+    plat = platform or sys.platform
+    if plat == "win32":
+        cmd = ["explorer", "/select,", str(target_path)]
+    elif plat == "darwin":
+        cmd = ["open", "-R", str(target_path)]
+    else:
+        cmd = ["xdg-open", str(target_path.parent)]
+
+    try:
+        popen(cmd)
+    except OSError as exc:
+        return LaunchResult(ok=False, command=tuple(cmd), error=f"無法開啟檔案管理員：{exc}")
+    return LaunchResult(ok=True, command=tuple(cmd))
+
+
+def run_command_in_terminal(
+    target_dir: Path,
+    command: Sequence[str],
+    tools: ToolsConfig | None = None,
+    *,
+    profile: TerminalProfile | str | None = None,
+    popen: Callable[..., object] = subprocess.Popen,
+    which: Callable[[str], str | None] = shutil.which,
+) -> LaunchResult:
+    """Launch a visible terminal window in `target_dir` executing `command` and staying open."""
+    if not target_dir.is_dir():
+        return LaunchResult(ok=False, error=f"目標資料夾不存在：{target_dir}")
+    args = [str(part) for part in command if str(part)]
+    if not args:
+        return LaunchResult(ok=False, error="指令不可為空白。")
+
+    cfg = tools or ToolsConfig()
+    raw_profile = profile if profile is not None else cfg.default_terminal
+    try:
+        resolved = (
+            raw_profile
+            if isinstance(raw_profile, TerminalProfile)
+            else TerminalProfile(str(raw_profile).strip().lower())
+        )
+    except ValueError:
+        resolved = cfg.default_terminal
+
+    if resolved == TerminalProfile.CMD:
+        cmd_line = subprocess.list2cmdline(args)
+        template: list[str] = ["cmd.exe", "/k", cmd_line]
+        return _spawn_command(
+            template,
+            target_dir,
+            append_path_if_missing=False,
+            new_console=True,
+            popen=popen,
+            which=which,
+        )
+
+    if resolved == TerminalProfile.PWSH:
+        ps_tokens = " ".join("'" + tok.replace("'", "''") + "'" for tok in args)
+        ps_expr = f"& {ps_tokens}"
+        primary = _spawn_command(
+            ["pwsh", "-NoExit", "-WorkingDirectory", str(target_dir), "-Command", ps_expr],
+            target_dir,
+            append_path_if_missing=False,
+            new_console=True,
+            popen=popen,
+            which=which,
+        )
+        if primary.ok:
+            return primary
+        return _spawn_command(
+            ["powershell.exe", "-NoExit", "-Command", ps_expr],
+            target_dir,
+            append_path_if_missing=False,
+            new_console=True,
+            popen=popen,
+            which=which,
+        )
+
+    # Windows Terminal (`wt`): run inside `cmd /k` so output stays visible after completion
+    cmd_line = subprocess.list2cmdline(args)
+    primary = _spawn_command(
+        ["wt", "-d", str(target_dir), "cmd.exe", "/k", cmd_line],
+        target_dir,
+        append_path_if_missing=False,
+        popen=popen,
+        which=which,
+    )
+    if primary.ok:
+        return primary
+    return run_command_in_terminal(
+        target_dir,
+        args,
+        cfg,
+        profile=TerminalProfile.PWSH,
+        popen=popen,
+        which=which,
+    )
+
+
 def open_in_explorer(
     target_dir: Path,
     *,

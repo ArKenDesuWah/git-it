@@ -14,6 +14,7 @@ from gitit.workspace import (
     ToolsConfig,
     WorkspaceConfig,
     WorkspaceRoot,
+    apply_config_to_projects,
     detect_stack_tags,
     discover_workspace,
     find_matching_projects,
@@ -21,7 +22,9 @@ from gitit.workspace import (
     load_workspace_config,
     normalize_project_key,
     record_recent_project,
+    reorder_pinned_projects,
     save_workspace_config,
+    set_project_pinned,
 )
 
 
@@ -247,3 +250,54 @@ def test_workspace_config_backward_compat_without_recent_or_default_terminal(
     assert loaded.tools.default_terminal == TerminalProfile.WT
     assert loaded.tools.cmd_command == ("cmd.exe", "/k")
     assert loaded.ui_state.recent_projects == ()
+    assert loaded.ui_state.pinned_order == ()
+
+
+def test_pinned_order_persistence_and_reordering(tmp_path: Path) -> None:
+    root = tmp_path / "projects"
+    p_a = root / "cat" / "alpha"
+    p_b = root / "cat" / "beta"
+    p_c = root / "cat" / "gamma"
+    p_hidden = root / "cat" / "delta-hidden"
+    for p in (p_a, p_b, p_c, p_hidden):
+        _mk_git(p)
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(root), mode=RootScanMode.CATEGORIZED),),
+        project_overrides={
+            normalize_project_key(p_hidden): ProjectOverride(pinned=True, hidden=True),
+        },
+    )
+    cfg = set_project_pinned(cfg, normalize_project_key(p_c), True)
+    cfg = set_project_pinned(cfg, normalize_project_key(p_a), True)
+    cfg = set_project_pinned(cfg, normalize_project_key(p_b), True)
+
+    # Pin order matches insertion order: gamma, alpha, beta
+    res = discover_workspace(cfg)
+    assert [p.name for p in res.projects] == ["gamma", "alpha", "beta"]
+
+    # Custom reorder via visible pinned list preserves hidden pinned entry at tail
+    cfg = reorder_pinned_projects(
+        cfg,
+        [normalize_project_key(p_b), normalize_project_key(p_c), normalize_project_key(p_a)],
+    )
+    assert cfg.ui_state.pinned_order == (
+        normalize_project_key(p_b),
+        normalize_project_key(p_c),
+        normalize_project_key(p_a),
+        normalize_project_key(p_hidden),
+    )
+
+    # Roundtrip through workspace.json preserves pinnedOrder
+    cfg_path = tmp_path / "workspace.json"
+    save_workspace_config(cfg, cfg_path)
+    loaded, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    assert loaded.ui_state.pinned_order == cfg.ui_state.pinned_order
+    assert [p.name for p in discover_workspace(loaded).projects] == ["beta", "gamma", "alpha"]
+
+    # In-place apply_config_to_projects unpins beta cleanly
+    unpinned_cfg = set_project_pinned(loaded, normalize_project_key(p_b), False)
+    updated = apply_config_to_projects(res.projects, unpinned_cfg)
+    assert [p.name for p in updated if p.pinned] == ["gamma", "alpha"]
+    assert normalize_project_key(p_b) not in unpinned_cfg.ui_state.pinned_order

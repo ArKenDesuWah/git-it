@@ -3,7 +3,7 @@ import subprocess
 import pytest
 
 from gitit.git_ops import GitCommandError
-from gitit.uv_ops import UvClient, inspect_uv_project
+from gitit.uv_ops import UvClient, inspect_uv_project, parse_uv_tool_list
 
 
 def test_inspect_uv_project_returns_false_without_pyproject(tmp_path):
@@ -68,3 +68,31 @@ def test_uv_client_raises_git_command_error_on_failure(tmp_path):
     client = UvClient(cwd=tmp_path, runner=fake_runner)
     with pytest.raises(GitCommandError, match="package not found"):
         client.add(["nonexistent-pkg"])
+
+
+def test_parse_uv_tool_list_and_upgrade_uninstall_commands(tmp_path):
+    sample = "gitit v0.2.0\n- gitit\n- gitit-app\nruff v0.17.7\n- ruff\n"
+    parsed = parse_uv_tool_list(sample)
+    assert len(parsed) == 2
+    assert parsed[0].name == "gitit"
+    assert parsed[0].version == "v0.2.0"
+    assert parsed[0].executables == ("gitit", "gitit-app")
+    assert parsed[1].name == "ruff"
+
+    assert parse_uv_tool_list("No tools installed\n") == []
+
+    recorded: list[list[str]] = []
+
+    def fake_runner(cmd, **kwargs):
+        recorded.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    client = UvClient(cwd=tmp_path, runner=fake_runner)
+    client.tool_upgrade("ruff")
+    client.tool_upgrade_all()
+    client.tool_uninstall("ruff")
+    assert recorded == [
+        ["uv", "tool", "upgrade", "ruff"],
+        ["uv", "tool", "upgrade", "--all"],
+        ["uv", "tool", "uninstall", "ruff"],
+    ]

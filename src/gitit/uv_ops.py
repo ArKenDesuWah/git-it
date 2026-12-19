@@ -21,6 +21,51 @@ def _extract_dep_name(spec: str) -> str | None:
 
 
 @dataclass(frozen=True)
+class InstalledUvTool:
+    """Structured entry parsed from `uv tool list` output."""
+
+    name: str
+    version: str
+    executables: tuple[str, ...] = ()
+
+
+def parse_uv_tool_list(raw: str) -> list[InstalledUvTool]:
+    """Parse `uv tool list` text output into structured tool records."""
+    tools: list[InstalledUvTool] = []
+    current_name: str | None = None
+    current_ver: str = ""
+    current_exes: list[str] = []
+
+    def _flush() -> None:
+        if current_name is not None:
+            tools.append(
+                InstalledUvTool(
+                    name=current_name,
+                    version=current_ver,
+                    executables=tuple(current_exes),
+                )
+            )
+
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.lower().startswith("no tools installed"):
+            continue
+        if stripped.startswith("- "):
+            exe = stripped[2:].strip()
+            if exe:
+                current_exes.append(exe)
+            continue
+        _flush()
+        parts = stripped.split(maxsplit=1)
+        current_name = parts[0]
+        current_ver = parts[1].strip() if len(parts) > 1 else ""
+        current_exes = []
+
+    _flush()
+    return tools
+
+
+@dataclass(frozen=True)
 class UvProjectInfo:
     """Detected Python/uv project metadata from `pyproject.toml`."""
 
@@ -139,3 +184,12 @@ class UvClient:
 
     def tool_list(self) -> str:
         return self._run(["uv", "tool", "list"])
+
+    def tool_upgrade(self, name: str) -> str:
+        return self._run(["uv", "tool", "upgrade", name])
+
+    def tool_upgrade_all(self) -> str:
+        return self._run(["uv", "tool", "upgrade", "--all"])
+
+    def tool_uninstall(self, name: str) -> str:
+        return self._run(["uv", "tool", "uninstall", name])
