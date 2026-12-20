@@ -23,22 +23,84 @@ class LaunchResult:
     error: str | None = None
 
 
+def _clean_title(title: str | None, fallback: str) -> str:
+    """Sanitize a terminal tab/window title so it never contains control chars or `;`."""
+    raw = title if title is not None else fallback
+    cleaned = " ".join(raw.replace(";", " ").split())
+    return cleaned or fallback or "gitit"
+
+
+def _sanitize_cmd_title(title: str) -> str:
+    """Strip CMD metacharacters so `cmd.exe /k title ...` cannot inject commands."""
+    forbidden = set('&|<>^%"\r\n')
+    cleaned = "".join(ch for ch in title if ch not in forbidden).strip()
+    return cleaned or "gitit"
+
+
+def _escape_ps_single_quoted(text: str) -> str:
+    return text.replace("'", "''")
+
+
+def _apply_terminal_title(cmd: Sequence[str], title: str) -> list[str]:
+    """Ensure `wt`, `cmd`, or `pwsh` launches with a readable project tab/window title."""
+    args = list(cmd)
+    if not args:
+        return args
+
+    exe = Path(args[0]).stem.lower()
+    if exe == "wt":
+        has_title_flag = any(
+            tok == "-T" or tok == "--title" or tok.startswith("--title=") for tok in args[1:]
+        )
+        if not has_title_flag:
+            insert_at = 2 if len(args) >= 2 and args[1].lower() in ("new-tab", "nt") else 1
+            args[insert_at:insert_at] = ["--title", title, "--suppressApplicationTitle"]
+        return args
+
+    if exe == "cmd":
+        safe_title = _sanitize_cmd_title(title)
+        for idx, tok in enumerate(args):
+            if tok.lower() == "/k":
+                if idx == len(args) - 1:
+                    args.append(f"title {safe_title}")
+                elif not args[idx + 1].lstrip().lower().startswith("title "):
+                    args[idx + 1] = f"title {safe_title} && {args[idx + 1]}"
+                return args
+        return args
+
+    if exe in ("pwsh", "powershell"):
+        has_cmd_flag = any(tok.lower() in ("-command", "-c") for tok in args[1:])
+        if not has_cmd_flag:
+            ps_title = _escape_ps_single_quoted(title)
+            args.extend(["-Command", f"$Host.UI.RawUI.WindowTitle = '{ps_title}'"])
+        return args
+
+    return args
+
+
 def expand_command_template(
     template: Sequence[str],
     target_dir: Path,
     *,
+    title: str | None = None,
     append_path_if_missing: bool = True,
 ) -> list[str]:
-    """Expand `{path}` placeholders into a concrete list-argument command."""
+    """Expand `{path}`, `{name}`, and `{title}` placeholders into a list-argument command."""
     target_str = str(target_dir)
+    clean_name = _clean_title(target_dir.name, "gitit")
+    clean_title = _clean_title(title, clean_name)
     expanded: list[str] = []
     has_placeholder = False
     for token in template:
-        if "{path}" in token:
+        replaced = token
+        if "{path}" in replaced:
             has_placeholder = True
-            expanded.append(token.replace("{path}", target_str))
-        else:
-            expanded.append(token)
+            replaced = replaced.replace("{path}", target_str)
+        if "{name}" in replaced:
+            replaced = replaced.replace("{name}", clean_name)
+        if "{title}" in replaced:
+            replaced = replaced.replace("{title}", clean_title)
+        expanded.append(replaced)
     if expanded and append_path_if_missing and not has_placeholder:
         expanded.append(target_str)
     return expanded
@@ -67,6 +129,8 @@ def _spawn_command(
     template: Sequence[str],
     target_dir: Path,
     *,
+    title: str | None = None,
+    apply_terminal_title: bool = False,
     append_path_if_missing: bool = True,
     new_console: bool = False,
     popen: Callable[..., object] = subprocess.Popen,
@@ -75,13 +139,18 @@ def _spawn_command(
     if not target_dir.is_dir():
         return LaunchResult(ok=False, error=f"目標資料夾不存在：{target_dir}")
 
+    resolved_title = _clean_title(title, target_dir.name)
     expanded = expand_command_template(
         template,
         target_dir,
+        title=resolved_title,
         append_path_if_missing=append_path_if_missing,
     )
     if not expanded:
         return LaunchResult(ok=False, error="尚未設定外部工具啟動指令。")
+
+    if apply_terminal_title:
+        expanded = _apply_terminal_title(expanded, resolved_title)
 
     cmd = _resolve_executable(expanded, which=which)
     try:
@@ -113,6 +182,7 @@ def open_in_cmd(
     target_dir: Path,
     tools: ToolsConfig | None = None,
     *,
+    title: str | None = None,
     popen: Callable[..., object] = subprocess.Popen,
     which: Callable[[str], str | None] = shutil.which,
 ) -> LaunchResult:
@@ -121,6 +191,8 @@ def open_in_cmd(
     return _spawn_command(
         cfg.cmd_command,
         target_dir,
+        title=title,
+        apply_terminal_title=True,
         append_path_if_missing=False,
         new_console=True,
         popen=popen,
@@ -132,6 +204,7 @@ def open_in_pwsh(
     target_dir: Path,
     tools: ToolsConfig | None = None,
     *,
+    title: str | None = None,
     popen: Callable[..., object] = subprocess.Popen,
     which: Callable[[str], str | None] = shutil.which,
 ) -> LaunchResult:
@@ -140,6 +213,8 @@ def open_in_pwsh(
     primary = _spawn_command(
         cfg.pwsh_command,
         target_dir,
+        title=title,
+        apply_terminal_title=True,
         append_path_if_missing=False,
         new_console=True,
         popen=popen,
@@ -150,6 +225,8 @@ def open_in_pwsh(
     fallback = _spawn_command(
         cfg.pwsh_fallback,
         target_dir,
+        title=title,
+        apply_terminal_title=True,
         append_path_if_missing=False,
         new_console=True,
         popen=popen,
@@ -162,6 +239,7 @@ def open_in_wt(
     target_dir: Path,
     tools: ToolsConfig | None = None,
     *,
+    title: str | None = None,
     popen: Callable[..., object] = subprocess.Popen,
     which: Callable[[str], str | None] = shutil.which,
 ) -> LaunchResult:
@@ -170,6 +248,8 @@ def open_in_wt(
     primary = _spawn_command(
         cfg.terminal_command,
         target_dir,
+        title=title,
+        apply_terminal_title=True,
         append_path_if_missing=True,
         popen=popen,
         which=which,
@@ -180,6 +260,8 @@ def open_in_wt(
         fallback = _spawn_command(
             cfg.terminal_fallback,
             target_dir,
+            title=title,
+            apply_terminal_title=True,
             append_path_if_missing=False,
             new_console=True,
             popen=popen,
@@ -187,7 +269,7 @@ def open_in_wt(
         )
         if fallback.ok:
             return fallback
-    return open_in_pwsh(target_dir, cfg, popen=popen, which=which)
+    return open_in_pwsh(target_dir, cfg, title=title, popen=popen, which=which)
 
 
 def open_in_terminal(
@@ -195,6 +277,7 @@ def open_in_terminal(
     tools: ToolsConfig | None = None,
     *,
     profile: TerminalProfile | str | None = None,
+    title: str | None = None,
     popen: Callable[..., object] = subprocess.Popen,
     which: Callable[[str], str | None] = shutil.which,
 ) -> LaunchResult:
@@ -211,10 +294,10 @@ def open_in_terminal(
         resolved = cfg.default_terminal
 
     if resolved == TerminalProfile.CMD:
-        return open_in_cmd(target_dir, cfg, popen=popen, which=which)
+        return open_in_cmd(target_dir, cfg, title=title, popen=popen, which=which)
     if resolved == TerminalProfile.PWSH:
-        return open_in_pwsh(target_dir, cfg, popen=popen, which=which)
-    return open_in_wt(target_dir, cfg, popen=popen, which=which)
+        return open_in_pwsh(target_dir, cfg, title=title, popen=popen, which=which)
+    return open_in_wt(target_dir, cfg, title=title, popen=popen, which=which)
 
 
 def open_file_in_editor(
@@ -278,6 +361,7 @@ def run_command_in_terminal(
     tools: ToolsConfig | None = None,
     *,
     profile: TerminalProfile | str | None = None,
+    title: str | None = None,
     popen: Callable[..., object] = subprocess.Popen,
     which: Callable[[str], str | None] = shutil.which,
 ) -> LaunchResult:
@@ -299,9 +383,13 @@ def run_command_in_terminal(
     except ValueError:
         resolved = cfg.default_terminal
 
+    default_title = f"{target_dir.name}: {' '.join(args[:2])}"
+    tab_title = _clean_title(title, default_title)
+
     if resolved == TerminalProfile.CMD:
         cmd_line = subprocess.list2cmdline(args)
-        template: list[str] = ["cmd.exe", "/k", cmd_line]
+        safe_title = _sanitize_cmd_title(tab_title)
+        template: list[str] = ["cmd.exe", "/k", f"title {safe_title} && {cmd_line}"]
         return _spawn_command(
             template,
             target_dir,
@@ -313,7 +401,8 @@ def run_command_in_terminal(
 
     if resolved == TerminalProfile.PWSH:
         ps_tokens = " ".join("'" + tok.replace("'", "''") + "'" for tok in args)
-        ps_expr = f"& {ps_tokens}"
+        ps_title = _escape_ps_single_quoted(tab_title)
+        ps_expr = f"$Host.UI.RawUI.WindowTitle = '{ps_title}'; & {ps_tokens}"
         primary = _spawn_command(
             ["pwsh", "-NoExit", "-WorkingDirectory", str(target_dir), "-Command", ps_expr],
             target_dir,
@@ -333,10 +422,20 @@ def run_command_in_terminal(
             which=which,
         )
 
-    # Windows Terminal (`wt`): run inside `cmd /k` so output stays visible after completion
+    # Windows Terminal (`wt`): set tab title & run inside `cmd /k` so output stays visible
     cmd_line = subprocess.list2cmdline(args)
     primary = _spawn_command(
-        ["wt", "-d", str(target_dir), "cmd.exe", "/k", cmd_line],
+        [
+            "wt",
+            "--title",
+            tab_title,
+            "--suppressApplicationTitle",
+            "-d",
+            str(target_dir),
+            "cmd.exe",
+            "/k",
+            cmd_line,
+        ],
         target_dir,
         append_path_if_missing=False,
         popen=popen,
@@ -349,6 +448,7 @@ def run_command_in_terminal(
         args,
         cfg,
         profile=TerminalProfile.PWSH,
+        title=tab_title,
         popen=popen,
         which=which,
     )
