@@ -73,6 +73,7 @@ def run_desktop_options(
 
     from PySide6.QtWidgets import QApplication
 
+    from gitit.desktop.app_icon import build_app_icon
     from gitit.desktop.main_window import DevManagerWindow
     from gitit.platform.app_identity import set_app_user_model_id
     from gitit.platform.single_instance import SingleInstanceServer
@@ -84,6 +85,7 @@ def run_desktop_options(
     if app is None:
         app = QApplication(sys.argv[:1])
     app.setApplicationName("gitit Dev Manager")
+    app.setWindowIcon(build_app_icon())
 
     ipc = SingleInstanceServer()
     if ipc.try_notify_existing(_build_handoff_commands(project=project, theme_pack=theme_pack)):

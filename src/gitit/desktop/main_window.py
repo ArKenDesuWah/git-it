@@ -6,12 +6,14 @@ import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QMouseEvent, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QDialog,
     QFrame,
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from gitit.config import ConfigSnapshot, load_config
+from gitit.desktop.app_icon import build_app_icon, render_app_icon_pixmap
 from gitit.desktop.changes_view import ChangesView
 from gitit.desktop.dialogs import PublishOptions, PublishRepoDialog, WorkspaceRootDialog
 from gitit.desktop.files_view import FilesView
@@ -75,6 +78,7 @@ from gitit.theme import (
 from gitit.workspace import (
     DEFAULT_CATEGORY,
     CategoryDef,
+    CustomScriptDef,
     ProjectEntry,
     ProjectOverride,
     TerminalProfile,
@@ -83,17 +87,64 @@ from gitit.workspace import (
     apply_config_to_projects,
     detect_stack_tags,
     discover_workspace,
+    get_project_custom_scripts,
+    get_project_script_order,
     get_status_cache_path,
+    get_workspace_config_path,
     list_effective_categories,
-    load_status_cache,
+    load_status_cache_snapshot,
     load_workspace_config,
     normalize_project_key,
     record_recent_project,
     reorder_pinned_projects,
     save_status_cache,
     save_workspace_config,
+    set_project_custom_scripts,
     set_project_pinned,
+    set_project_script_order,
 )
+
+
+class _MergedTitleBar(QFrame):
+    """Unified application header + frameless OS title bar with native move & double-click."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("topBar")
+        self.setFixedHeight(44)
+
+    def _is_interactive_child(self, pos: QPoint) -> bool:
+        child = self.childAt(pos)
+        while child is not None and child is not self:
+            if isinstance(child, QAbstractButton):
+                return True
+            child = child.parentWidget()
+        return False
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and not self._is_interactive_child(
+            event.position().toPoint()
+        ):
+            win = self.window()
+            handle = win.windowHandle() if win is not None else None
+            if handle is not None and handle.startSystemMove():
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and not self._is_interactive_child(
+            event.position().toPoint()
+        ):
+            win = self.window()
+            if win is not None:
+                if win.isMaximized():
+                    win.showNormal()
+                else:
+                    win.showMaximized()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
 
 @dataclass(frozen=True)
@@ -125,9 +176,20 @@ class DevManagerWindow(QMainWindow):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setWindowTitle("gitit — Master Dev Manager")
+        self.setWindowIcon(build_app_icon())
         self.resize(1380, 860)
         self.setMinimumSize(1040, 680)
+        self._resize_margin = 6
+        self.installEventFilter(self)
 
         self._config_path = config_path
         self._status_cache_path = get_status_cache_path(config_path)
@@ -173,6 +235,7 @@ class DevManagerWindow(QMainWindow):
         self._portfolio_gen = 0
         self._sync_done_count = 0
         self._sync_total_count = 0
+        self._last_synced_at: str | None = None
         self._selection_gen = 0
         self._diff_gen = 0
         self._history_gen = 0
@@ -189,7 +252,12 @@ class DevManagerWindow(QMainWindow):
         self._refresh_hint_timer.timeout.connect(self._show_refreshing_label)
 
         self._build_ui()
-        self.portfolio_panel.preload_summaries(load_status_cache(self._status_cache_path))
+        cache_snap = load_status_cache_snapshot(self._status_cache_path)
+        self._last_synced_at = cache_snap.last_synced_at
+        self.portfolio_panel.preload_summaries(
+            cache_snap.summaries,
+            last_synced_at=cache_snap.last_synced_at,
+        )
         self._bind_shortcuts()
         self.apply_theme(self._tokens)
 
@@ -210,25 +278,22 @@ class DevManagerWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # ==================== Top Bar ====================
-        top_bar = QFrame()
-        top_bar.setObjectName("topBar")
-        top_bar.setFixedHeight(44)
-        top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(14, 0, 14, 0)
-        top_layout.setSpacing(10)
+        # ==================== Merged Application + Window Title Bar ====================
+        self._title_bar = _MergedTitleBar(self)
+        top_layout = QHBoxLayout(self._title_bar)
+        top_layout.setContentsMargins(12, 0, 0, 0)
+        top_layout.setSpacing(8)
 
-        brand = QLabel("🐙 gitit")
+        brand_icon = QLabel()
+        brand_icon.setPixmap(render_app_icon_pixmap(20))
+        brand_icon.setFixedSize(20, 20)
+        brand = QLabel("gitit")
         brand.setObjectName("brandTitle")
         subtitle = QLabel("Dev Manager")
         subtitle.setObjectName("mutedText")
+        top_layout.addWidget(brand_icon)
         top_layout.addWidget(brand)
         top_layout.addWidget(subtitle)
-
-        top_layout.addStretch(1)
-        self._breadcrumb_label = QLabel("未選擇專案")
-        self._breadcrumb_label.setObjectName("monoText")
-        top_layout.addWidget(self._breadcrumb_label)
         top_layout.addStretch(1)
 
         self._uv_tools_btn = QPushButton("uv Tools")
@@ -246,7 +311,34 @@ class DevManagerWindow(QMainWindow):
         settings_btn.clicked.connect(self.open_settings)
         top_layout.addWidget(settings_btn)
 
-        outer.addWidget(top_bar)
+        divider = QFrame()
+        divider.setObjectName("topBarDivider")
+        top_layout.addWidget(divider)
+
+        self.minimize_btn = QPushButton("─")
+        self.minimize_btn.setObjectName("winControlBtn")
+        self.minimize_btn.setToolTip("最小化")
+        self.minimize_btn.clicked.connect(self.showMinimized)
+
+        self.maximize_btn = QPushButton("☐")
+        self.maximize_btn.setObjectName("winControlBtn")
+        self.maximize_btn.setToolTip("最大化")
+        self.maximize_btn.clicked.connect(self._toggle_maximize)
+
+        self.close_btn = QPushButton("✕")
+        self.close_btn.setObjectName("winCloseBtn")
+        self.close_btn.setToolTip("關閉視窗")
+        self.close_btn.clicked.connect(self.close)
+
+        win_ctrl_row = QHBoxLayout()
+        win_ctrl_row.setContentsMargins(0, 0, 0, 0)
+        win_ctrl_row.setSpacing(0)
+        win_ctrl_row.addWidget(self.minimize_btn)
+        win_ctrl_row.addWidget(self.maximize_btn)
+        win_ctrl_row.addWidget(self.close_btn)
+        top_layout.addLayout(win_ctrl_row)
+
+        outer.addWidget(self._title_bar)
 
         # ==================== Status Banner (Retry & Expandable Detail) ====================
         self._banner = QFrame()
@@ -325,8 +417,12 @@ class DevManagerWindow(QMainWindow):
         self._stack_badge = QLabel("")
         self._stack_badge.setObjectName("badgeStack")
         self._stack_badge.setVisible(False)
+        self._project_path_label = QLabel("")
+        self._project_path_label.setObjectName("monoText")
+        self._project_path_label.setVisible(False)
         title_row.addWidget(self._project_title)
         title_row.addWidget(self._stack_badge)
+        title_row.addWidget(self._project_path_label)
         title_row.addStretch(1)
 
         self._git_meta_label = QLabel("")
@@ -423,6 +519,9 @@ class DevManagerWindow(QMainWindow):
 
         self.scripts_env_view = ScriptsEnvView()
         self.scripts_env_view.run_in_terminal_requested.connect(self._on_run_script_in_terminal)
+        self.scripts_env_view.custom_scripts_changed.connect(self._on_custom_scripts_changed)
+        self.scripts_env_view.script_order_changed.connect(self._on_script_order_changed)
+        self.scripts_env_view.open_file_requested.connect(self._on_open_file_in_editor)
         self.scripts_env_view.status_message.connect(
             lambda msg, tone: self.show_banner(msg, tone=tone)
         )
@@ -695,6 +794,8 @@ class DevManagerWindow(QMainWindow):
                     self._sync_done_count, self._sync_total_count
                 )
                 if self._sync_done_count >= self._sync_total_count:
+                    self._last_synced_at = datetime.now().astimezone().isoformat(timespec="seconds")
+                    self.portfolio_panel.set_last_synced_at(self._last_synced_at)
                     self._persist_status_cache()
             elif summary is not None:
                 self._persist_status_cache()
@@ -717,25 +818,36 @@ class DevManagerWindow(QMainWindow):
         self._active_project = entry
         if previous_key != entry.key:
             self._last_snapshot = None
+            self._active_summary = None
+            self._active_changes = []
             self._pending_history_hash = None
             self.changes_view.clear_composer(reset_type=True)
-            self.changes_view.clear_diff_preview()
-            self.history_view.clear_detail()
+            self.changes_view.set_loading(entry.name)
+            self.history_view.set_loading()
+            self._changes_stack.setCurrentIndex(1)
+            self._history_stack.setCurrentIndex(1)
+            self.tabs.setTabText(0, "Changes (…)")
+            self._git_meta_label.setText("正在讀取專案 Git 狀態…")
             self.files_view.set_project(entry.path)
-            self.scripts_env_view.set_project(entry.path)
+            self.scripts_env_view.set_project(
+                entry.path,
+                custom_scripts=get_project_custom_scripts(self._config, entry.key),
+                script_order=get_project_script_order(self._config, entry.key),
+                config_path=self._config_path or get_workspace_config_path(),
+            )
         self._config = replace(
             self._config,
             ui_state=replace(self._config.ui_state, last_selected_project=str(entry.path)),
         )
-        self._breadcrumb_label.setText(str(entry.path))
         self._project_title.setText(entry.name)
+        self._project_path_label.setText(str(entry.path))
+        self._project_path_label.setToolTip(str(entry.path))
+        self._project_path_label.setVisible(True)
         if entry.stack_tags:
             self._stack_badge.setText(" · ".join(entry.stack_tags))
             self._stack_badge.setVisible(True)
         else:
             self._stack_badge.setVisible(False)
-        if previous_key != entry.key:
-            self._git_meta_label.setText(f"Category: {entry.category}")
         self._update_header_actions()
         self.refresh_active_project()
 
@@ -1376,6 +1488,9 @@ class DevManagerWindow(QMainWindow):
         dlg.exec()
 
     def _on_open_file_in_editor(self, file_path: Path) -> None:
+        ws_path = self._config_path or get_workspace_config_path()
+        if file_path == ws_path and not file_path.is_file():
+            self._persist_config()
         res = open_file_in_editor(file_path, self._config.tools)
         if not res.ok and res.error:
             self.show_banner(res.error, tone="error")
@@ -1389,6 +1504,24 @@ class DevManagerWindow(QMainWindow):
         res = run_command_in_terminal(target_dir, command, self._config.tools)
         if not res.ok and res.error:
             self.show_banner(res.error, tone="error")
+
+    def _on_custom_scripts_changed(
+        self,
+        project_dir: Path,
+        scripts: list[CustomScriptDef],
+    ) -> None:
+        key = normalize_project_key(project_dir)
+        self._config = set_project_custom_scripts(self._config, key, scripts)
+        self._persist_config()
+
+    def _on_script_order_changed(
+        self,
+        project_dir: Path,
+        ordered_ids: list[str],
+    ) -> None:
+        key = normalize_project_key(project_dir)
+        self._config = set_project_script_order(self._config, key, ordered_ids)
+        self._persist_config()
 
     def _quick_add_root(self) -> None:
         dlg = WorkspaceRootDialog(parent=self)
@@ -1484,12 +1617,84 @@ class DevManagerWindow(QMainWindow):
         except OSError as exc:
             self.show_banner(f"儲存設定檔失敗：{exc}", tone="error")
 
+    def _toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def _hit_test_resize_edges(self, pos: QPoint) -> Qt.Edge:
+        edges = Qt.Edge(0)
+        if self.isMaximized():
+            return edges
+        m = self._resize_margin
+        w, h = self.width(), self.height()
+        if pos.x() <= m:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= w - m:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= m:
+            # Avoid stealing clicks on top-right window control buttons
+            if pos.x() < w - 132:
+                edges |= Qt.Edge.TopEdge
+        elif pos.y() >= h - m:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _cursor_for_edges(self, edges: Qt.Edge) -> Qt.CursorShape | None:
+        if edges in (
+            Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+            Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+        ):
+            return Qt.CursorShape.SizeFDiagCursor
+        if edges in (
+            Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+            Qt.Edge.LeftEdge | Qt.Edge.BottomEdge,
+        ):
+            return Qt.CursorShape.SizeBDiagCursor
+        if edges in (Qt.Edge.LeftEdge, Qt.Edge.RightEdge):
+            return Qt.CursorShape.SizeHorCursor
+        if edges in (Qt.Edge.TopEdge, Qt.Edge.BottomEdge):
+            return Qt.CursorShape.SizeVerCursor
+        return None
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if watched is self and not self.isMaximized():
+            etype = event.type()
+            if etype == QEvent.Type.HoverMove:
+                pos = event.position().toPoint()  # type: ignore[attr-defined]
+                cursor = self._cursor_for_edges(self._hit_test_resize_edges(pos))
+                if cursor is not None:
+                    self.setCursor(cursor)
+                else:
+                    self.unsetCursor()
+            elif (
+                etype == QEvent.Type.MouseButtonPress
+                and isinstance(event, QMouseEvent)
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                edges = self._hit_test_resize_edges(event.position().toPoint())
+                if edges != Qt.Edge(0):
+                    handle = self.windowHandle()
+                    if handle is not None and handle.startSystemResize(edges):
+                        return True
+        return super().eventFilter(watched, event)
+
     def _persist_status_cache(self) -> None:
         with contextlib.suppress(OSError):
-            save_status_cache(self.portfolio_panel.cached_summaries(), self._status_cache_path)
+            save_status_cache(
+                self.portfolio_panel.cached_summaries(),
+                self._status_cache_path,
+                last_synced_at=self._last_synced_at,
+            )
 
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt override)
         super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            is_max = self.isMaximized()
+            self.maximize_btn.setText("❐" if is_max else "☐")
+            self.maximize_btn.setToolTip("還原視窗" if is_max else "最大化")
+            return
         if event.type() != QEvent.Type.ActivationChange:
             return
         if not self.isActiveWindow():

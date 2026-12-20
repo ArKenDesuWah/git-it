@@ -290,6 +290,35 @@ QFrame#topBar {{
     border-bottom: 1px solid {t.border_subtle};
 }}
 
+QPushButton#winControlBtn, QPushButton#winCloseBtn {{
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    color: {t.text_secondary};
+    font-size: 13px;
+    padding: 0px;
+    min-width: 42px;
+    max-width: 42px;
+    min-height: 43px;
+    max-height: 43px;
+}}
+QPushButton#winControlBtn:hover {{
+    background-color: {t.bg_hover};
+    color: {t.text_primary};
+}}
+QPushButton#winCloseBtn:hover {{
+    background-color: #E81123;
+    color: #FFFFFF;
+}}
+
+QFrame#topBarDivider {{
+    background-color: {t.border_subtle};
+    min-width: 1px;
+    max-width: 1px;
+    margin-top: 10px;
+    margin-bottom: 10px;
+}}
+
 QFrame#portfolioPanel {{
     background-color: {t.bg_surface};
     border-right: 1px solid {t.border_subtle};
@@ -539,6 +568,11 @@ QPushButton[variant="link"] {{
 }}
 QPushButton[variant="link"]:hover {{
     text-decoration: underline;
+}}
+
+QPushButton[variant="icon"] {{
+    padding: 5px 9px;
+    min-width: 28px;
 }}
 
 QTreeWidget, QListWidget {{

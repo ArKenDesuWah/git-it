@@ -210,3 +210,31 @@ def test_run_command_in_terminal_and_file_helpers(tmp_path: Path) -> None:
     assert launched[2] == ["code", str(sample_file)]
     assert reveal_in_explorer(sample_file, popen=fake_popen, platform="win32").ok is True
     assert launched[3] == ["explorer", "/select,", str(sample_file)]
+
+
+def test_launcher_strips_foreign_virtual_env_when_spawning_other_project(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    gitit_venv = tmp_path / "gitit" / ".venv"
+    scribe = tmp_path / "scribe"
+    (gitit_venv / "Scripts").mkdir(parents=True)
+    scribe.mkdir()
+    monkeypatch.setenv("VIRTUAL_ENV", str(gitit_venv))
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    def fake_popen(_cmd: list[str], **kwargs: Any) -> object:
+        captured_kwargs.append(kwargs)
+        return object()
+
+    res = run_command_in_terminal(
+        scribe,
+        ["uv", "run", "scribe", "--dev"],
+        profile=TerminalProfile.WT,
+        popen=fake_popen,
+        which=lambda _e: None,
+    )
+    assert res.ok is True
+    assert "env" in captured_kwargs[0]
+    assert "VIRTUAL_ENV" not in captured_kwargs[0]["env"]

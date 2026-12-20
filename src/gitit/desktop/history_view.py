@@ -196,6 +196,15 @@ class HistoryView(QWidget):
             self._updating_filters = False
         self._emit_filter()
 
+    def set_loading(self) -> None:
+        """Show a calm in-place loading state while fetching commit history."""
+        self.commit_list.clear()
+        self._current_hash = None
+        self._empty_label.setText("正在讀取 Commit 歷史…")
+        self._empty_label.setVisible(True)
+        self.commit_list.setVisible(False)
+        self.clear_detail()
+
     def set_commits(self, entries: Sequence[CommitEntry]) -> None:
         self.commit_list.clear()
         self._current_hash = None
@@ -210,6 +219,7 @@ class HistoryView(QWidget):
             self.commit_list.addItem(item)
 
         has_entries = len(entries) > 0
+        self._empty_label.setText("目前沒有符合條件的 Commit 紀錄。")
         self._empty_label.setVisible(not has_entries)
         self.commit_list.setVisible(has_entries)
         if has_entries:

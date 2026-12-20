@@ -7,16 +7,33 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Qt, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QMimeData, QPoint, QProcess, QProcessEnvironment, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDrag,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QGuiApplication,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+)
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
     QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -27,14 +44,233 @@ from PySide6.QtWidgets import (
 )
 
 from gitit.desktop.workers import TaskRunner
-from gitit.scripts_ops import ProjectScript, discover_project_scripts
-from gitit.uv_ops import UvClient, UvProjectInfo, inspect_uv_project
+from gitit.scripts_ops import (
+    ProjectScript,
+    append_extra_args,
+    discover_project_scripts,
+    parse_command_args,
+)
+from gitit.uv_ops import UvClient, UvProjectInfo, build_clean_project_env, inspect_uv_project
+from gitit.workspace import CustomScriptDef, get_workspace_config_path
+
+_SCRIPT_MIME_TYPE = "application/x-gitit-script-id"
+
+
+class _DraggableScriptRow(QFrame):
+    """Script card row supporting smooth drag-and-drop reordering."""
+
+    def __init__(
+        self,
+        script_id: str,
+        *,
+        draggable: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.script_id = script_id
+        self._draggable = draggable
+        self._drag_start_pos: QPoint | None = None
+        self.setObjectName("scriptRow")
+
+    def _is_on_button(self, pos: QPoint) -> bool:
+        child = self.childAt(pos)
+        while child is not None and child is not self:
+            if isinstance(child, QAbstractButton):
+                return True
+            child = child.parentWidget()
+        return False
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            self._draggable
+            and event.button() == Qt.MouseButton.LeftButton
+            and not self._is_on_button(event.position().toPoint())
+        ):
+            self._drag_start_pos = event.position().toPoint()
+        else:
+            self._drag_start_pos = None
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            self._draggable
+            and self._drag_start_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._drag_start_pos).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self._drag_start_pos = None
+            drag = QDrag(self)
+            mime = QMimeData()
+            mime.setData(_SCRIPT_MIME_TYPE, self.script_id.encode("utf-8"))
+            drag.setMimeData(mime)
+            pix = self.grab()
+            drag.setPixmap(pix)
+            drag.setHotSpot(event.position().toPoint())
+            drag.exec(Qt.DropAction.MoveAction)
+            return
+        super().mouseMoveEvent(event)
+
+
+class _ScriptsDropContainer(QWidget):
+    """Container hosting draggable script rows with a crisp insertion line indicator."""
+
+    script_dropped = Signal(str, int)  # dragged script_id, target insert index
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._drop_index: int | None = None
+
+    def _script_rows(self) -> list[_DraggableScriptRow]:
+        layout = self.layout()
+        if layout is None:
+            return []
+        rows: list[_DraggableScriptRow] = []
+        for idx in range(layout.count()):
+            item = layout.itemAt(idx)
+            widget = item.widget() if item is not None else None
+            if isinstance(widget, _DraggableScriptRow):
+                rows.append(widget)
+        return rows
+
+    def _calc_drop_index(self, y: int) -> int:
+        rows = self._script_rows()
+        for idx, row in enumerate(rows):
+            mid_y = row.geometry().center().y()
+            if y < mid_y:
+                return idx
+        return len(rows)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(_SCRIPT_MIME_TYPE):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        if not event.mimeData().hasFormat(_SCRIPT_MIME_TYPE):
+            event.ignore()
+            return
+        self._drop_index = self._calc_drop_index(event.position().toPoint().y())
+        self.update()
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # noqa: N802
+        self._drop_index = None
+        self.update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        if not event.mimeData().hasFormat(_SCRIPT_MIME_TYPE):
+            event.ignore()
+            return
+        raw_bytes = bytes(event.mimeData().data(_SCRIPT_MIME_TYPE))
+        script_id = raw_bytes.decode("utf-8", errors="ignore").strip()
+        insert_idx = self._calc_drop_index(event.position().toPoint().y())
+        self._drop_index = None
+        self.update()
+        event.acceptProposedAction()
+        if script_id:
+            self.script_dropped.emit(script_id, insert_idx)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._drop_index is None:
+            return
+        rows = self._script_rows()
+        if not rows:
+            return
+        if self._drop_index <= 0:
+            line_y = max(1, rows[0].geometry().top() - 3)
+        elif self._drop_index >= len(rows):
+            line_y = rows[-1].geometry().bottom() + 3
+        else:
+            prev_bottom = rows[self._drop_index - 1].geometry().bottom()
+            next_top = rows[self._drop_index].geometry().top()
+            line_y = (prev_bottom + next_top) // 2
+
+        painter = QPainter(self)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#58A6FF"))
+        painter.drawRoundedRect(4, line_y - 1, max(10, self.width() - 12), 3, 1.5, 1.5)
+        painter.end()
+
+
+class CustomScriptDialog(QDialog):
+    """Add or edit a per-project custom script stored in ~/.config/gitit/workspace.json."""
+
+    def __init__(
+        self,
+        *,
+        project_name: str = "project",
+        existing: CustomScriptDef | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("編輯自訂指令" if existing else "新增專案自訂指令")
+        self.setMinimumWidth(460)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        hint = QLabel(
+            "此指令僅存於 gitit 本機設定檔 (~/.config/gitit/workspace.json)，"
+            "不會修改專案內的任何檔案。"
+        )
+        hint.setObjectName("mutedText")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        self.name_input = QLineEdit(existing.name if existing else "")
+        self.name_input.setPlaceholderText("例如：dev、start、build-win")
+
+        self.command_input = QLineEdit(" ".join(existing.command) if existing else "")
+        self.command_input.setPlaceholderText(f"例如：uv run {project_name} --dev")
+
+        self.prefer_terminal_check = QCheckBox("預設強調使用外部終端機開啟 (↗ Terminal)")
+        self.prefer_terminal_check.setChecked(existing.prefer_terminal if existing else True)
+
+        form.addRow("指令名稱：", self.name_input)
+        form.addRow("完整指令：", self.command_input)
+        form.addRow("", self.prefer_terminal_check)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._validate_and_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _validate_and_accept(self) -> None:
+        if not self.name_input.text().strip():
+            QMessageBox.warning(self, "名稱必填", "請輸入自訂指令的顯示名稱（例如 dev）。")
+            return
+        if not parse_command_args(self.command_input.text()):
+            QMessageBox.warning(
+                self, "指令必填", "請輸入可執行的指令（例如 uv run scribe --dev）。"
+            )
+            return
+        self.accept()
+
+    def result_script(self) -> CustomScriptDef:
+        return CustomScriptDef(
+            name=self.name_input.text().strip(),
+            command=parse_command_args(self.command_input.text()),
+            prefer_terminal=self.prefer_terminal_check.isChecked(),
+        )
 
 
 class ScriptsEnvView(QWidget):
     """Displays runnable project scripts, Python/uv env controls, and a live output console."""
 
     run_in_terminal_requested = Signal(object, list)  # Path, list[str] command
+    custom_scripts_changed = Signal(object, list)  # Path, list[CustomScriptDef]
+    script_order_changed = Signal(object, list)  # Path, list[str] ordered script_ids
+    open_file_requested = Signal(object)  # Path (setting/script file to open in editor)
     status_message = Signal(str, str)  # message, tone ("info" | "success" | "warning" | "error")
 
     def __init__(
@@ -45,6 +281,9 @@ class ScriptsEnvView(QWidget):
     ) -> None:
         super().__init__(parent)
         self._project_dir: Path | None = None
+        self._config_path: Path | None = None
+        self._custom_scripts: list[CustomScriptDef] = []
+        self._script_order: list[str] = []
         self._scripts: list[ProjectScript] = []
         self._uv_info = UvProjectInfo(is_uv_project=False)
         self._uv_factory = uv_factory
@@ -73,18 +312,40 @@ class ScriptsEnvView(QWidget):
         sc_layout.setSpacing(8)
 
         sc_header = QHBoxLayout()
-        sc_title = QLabel("PROJECT SCRIPTS (pyproject.toml / package.json / scripts/)")
+        sc_title = QLabel("PROJECT SCRIPTS (custom / pyproject.toml / package.json / scripts/)")
         sc_title.setObjectName("sectionTitle")
+        self._add_script_btn = QPushButton("+ Add")
+        self._add_script_btn.setProperty("variant", "primary")
+        self._add_script_btn.setToolTip(
+            "新增專案專屬自訂指令（如 uv run scribe --dev），存於 gitit 設定檔不修改專案"
+        )
+        self._add_script_btn.clicked.connect(self._on_add_custom_script_clicked)
+
+        self._config_files_btn = QPushButton("⚙ 設定檔")
+        self._config_files_btn.setToolTip("快速在編輯器開啟此專案的相關設定檔")
+        self._config_files_menu = QMenu(self._config_files_btn)
+        self._config_files_menu.aboutToShow.connect(self._populate_config_files_menu)
+        self._config_files_btn.setMenu(self._config_files_menu)
+
         rescan_btn = QPushButton("↻ 掃描")
         rescan_btn.clicked.connect(self.refresh_project)
         sc_header.addWidget(sc_title)
         sc_header.addStretch(1)
+        sc_header.addWidget(self._add_script_btn)
+        sc_header.addWidget(self._config_files_btn)
         sc_header.addWidget(rescan_btn)
         sc_layout.addLayout(sc_header)
 
+        self.extra_args_input = QLineEdit()
+        self.extra_args_input.setPlaceholderText(
+            "額外執行參數（選填，如 --dev --port 8080；將自動附加於下方 ▶ Run / ↗ Terminal）…"
+        )
+        self.extra_args_input.setClearButtonEnabled(True)
+        sc_layout.addWidget(self.extra_args_input)
+
         self._scripts_empty = QLabel(
-            "尚未偵測到可執行腳本。可在 Python 專案的 pyproject.toml 新增 [tool.gitit.scripts]，"
-            "或在 Node 專案的 package.json 定義 scripts。"
+            "尚未偵測到可執行腳本。可點擊右上角「+ Add」新增本機自訂指令，"
+            "或在專案的 pyproject.toml 新增 [tool.gitit.scripts] / package.json 定義 scripts。"
         )
         self._scripts_empty.setObjectName("mutedText")
         self._scripts_empty.setWordWrap(True)
@@ -94,7 +355,8 @@ class ScriptsEnvView(QWidget):
         self._scripts_scroll = QScrollArea()
         self._scripts_scroll.setWidgetResizable(True)
         self._scripts_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scripts_container = QWidget()
+        self._scripts_container = _ScriptsDropContainer()
+        self._scripts_container.script_dropped.connect(self.reorder_script_drop)
         self._scripts_list_layout = QVBoxLayout(self._scripts_container)
         self._scripts_list_layout.setContentsMargins(0, 0, 4, 0)
         self._scripts_list_layout.setSpacing(6)
@@ -227,22 +489,225 @@ class ScriptsEnvView(QWidget):
             self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
         )
 
-    def set_project(self, project_dir: Path | None) -> None:
+    def set_project(
+        self,
+        project_dir: Path | None,
+        *,
+        custom_scripts: Sequence[CustomScriptDef] = (),
+        script_order: Sequence[str] = (),
+        config_path: Path | None = None,
+    ) -> None:
+        changed_dir = project_dir != self._project_dir
         self._project_dir = project_dir
+        self._config_path = config_path
+        self._custom_scripts = list(custom_scripts)
+        self._script_order = list(script_order)
+        if changed_dir:
+            self.extra_args_input.clear()
         self.refresh_project()
 
     def refresh_project(self) -> None:
         if self._project_dir is None or not self._project_dir.is_dir():
             self._scripts = []
             self._uv_info = UvProjectInfo(is_uv_project=False)
+            self._add_script_btn.setEnabled(False)
+            self._config_files_btn.setEnabled(False)
             self._render_scripts()
             self._render_uv_panel()
             return
 
-        self._scripts = discover_project_scripts(self._project_dir)
+        self._add_script_btn.setEnabled(True)
+        self._config_files_btn.setEnabled(True)
+        self._scripts = discover_project_scripts(
+            self._project_dir,
+            custom_scripts=self._custom_scripts,
+            script_order=self._script_order,
+            config_path=self._config_path,
+        )
         self._uv_info = inspect_uv_project(self._project_dir)
         self._render_scripts()
         self._render_uv_panel()
+
+    def move_script(self, script_id: str, direction: str) -> bool:
+        """Reorder any project script (`up`, `down`, `top`, `bottom`) and persist order."""
+        if self._project_dir is None or len(self._scripts) < 2:
+            return False
+        ids = [s.script_id for s in self._scripts]
+        if script_id not in ids:
+            return False
+        idx = ids.index(script_id)
+        if direction == "up":
+            if idx <= 0:
+                return False
+            ids[idx - 1], ids[idx] = ids[idx], ids[idx - 1]
+        elif direction == "down":
+            if idx >= len(ids) - 1:
+                return False
+            ids[idx], ids[idx + 1] = ids[idx + 1], ids[idx]
+        elif direction == "top":
+            if idx <= 0:
+                return False
+            ids.insert(0, ids.pop(idx))
+        elif direction == "bottom":
+            if idx >= len(ids) - 1:
+                return False
+            ids.append(ids.pop(idx))
+        else:
+            return False
+
+        self._script_order = ids
+        self.script_order_changed.emit(self._project_dir, list(self._script_order))
+        self.refresh_project()
+        return True
+
+    def reorder_script_drop(self, script_id: str, insert_index: int) -> bool:
+        """Apply a drag-and-drop reorder to `insert_index` and persist script order."""
+        if self._project_dir is None or len(self._scripts) < 2:
+            return False
+        ids = [s.script_id for s in self._scripts]
+        if script_id not in ids:
+            return False
+        from_idx = ids.index(script_id)
+        clamped = max(0, min(insert_index, len(ids)))
+        if clamped == from_idx or clamped == from_idx + 1:
+            return False
+        moved = ids.pop(from_idx)
+        if from_idx < clamped:
+            clamped -= 1
+        ids.insert(clamped, moved)
+        self._script_order = ids
+        self.script_order_changed.emit(self._project_dir, list(self._script_order))
+        self.refresh_project()
+        return True
+
+    def _populate_config_files_menu(self) -> None:
+        self._config_files_menu.clear()
+        if self._project_dir is not None and self._project_dir.is_dir():
+            for filename in ("pyproject.toml", "package.json", "Cargo.toml", "go.mod"):
+                candidate = self._project_dir / filename
+                if candidate.is_file():
+                    self._config_files_menu.addAction(
+                        f"📄 {filename}",
+                        lambda p=candidate: self.open_file_requested.emit(p),
+                    )
+        ws_cfg = self._config_path if self._config_path is not None else get_workspace_config_path()
+        if self._config_files_menu.actions():
+            self._config_files_menu.addSeparator()
+        self._config_files_menu.addAction(
+            f"⚙ {ws_cfg.name}（gitit 本機設定）",
+            lambda p=ws_cfg: self.open_file_requested.emit(p),
+        )
+
+    def _open_script_context_menu(
+        self,
+        row: QFrame,
+        pos: QPoint,
+        script: ProjectScript,
+        row_idx: int,
+        total_rows: int,
+    ) -> None:
+        menu = QMenu(row)
+        if total_rows >= 2:
+            up_act = menu.addAction(
+                "↑ 上移",
+                lambda: self.move_script(script.script_id, "up"),
+            )
+            up_act.setEnabled(row_idx > 0)
+            down_act = menu.addAction(
+                "↓ 下移",
+                lambda: self.move_script(script.script_id, "down"),
+            )
+            down_act.setEnabled(row_idx < total_rows - 1)
+            top_act = menu.addAction(
+                "⤒ 移至最前",
+                lambda: self.move_script(script.script_id, "top"),
+            )
+            top_act.setEnabled(row_idx > 0)
+            bottom_act = menu.addAction(
+                "⤓ 移至最後",
+                lambda: self.move_script(script.script_id, "bottom"),
+            )
+            bottom_act.setEnabled(row_idx < total_rows - 1)
+            menu.addSeparator()
+
+        if script.source_file is not None:
+            menu.addAction(
+                f"📄 開啟相關設定檔 ({script.source_file.name})",
+                lambda p=script.source_file: self.open_file_requested.emit(p),
+            )
+        if script.is_custom and script.custom_index is not None:
+            c_idx = script.custom_index
+            menu.addSeparator()
+            menu.addAction(
+                "✎ 編輯自訂指令",
+                lambda idx=c_idx: self._on_edit_custom_script_clicked(idx),
+            )
+            menu.addAction(
+                "✕ 刪除自訂指令",
+                lambda idx=c_idx: self._on_delete_custom_script_clicked(idx),
+            )
+        menu.exec(row.mapToGlobal(pos))
+
+    def add_custom_script(self, script: CustomScriptDef) -> None:
+        """Append a project-scoped custom script, refresh UI, and notify persistence layer."""
+        if self._project_dir is None:
+            return
+        self._custom_scripts.append(script)
+        self.custom_scripts_changed.emit(self._project_dir, list(self._custom_scripts))
+        self.refresh_project()
+
+    def update_custom_script(self, index: int, script: CustomScriptDef) -> bool:
+        """Update an existing custom script by index and emit `custom_scripts_changed`."""
+        if self._project_dir is None or index < 0 or index >= len(self._custom_scripts):
+            return False
+        self._custom_scripts[index] = script
+        self.custom_scripts_changed.emit(self._project_dir, list(self._custom_scripts))
+        self.refresh_project()
+        return True
+
+    def delete_custom_script(self, index: int) -> bool:
+        """Delete a custom script by index and emit `custom_scripts_changed`."""
+        if self._project_dir is None or index < 0 or index >= len(self._custom_scripts):
+            return False
+        self._custom_scripts.pop(index)
+        self.custom_scripts_changed.emit(self._project_dir, list(self._custom_scripts))
+        self.refresh_project()
+        return True
+
+    def _on_add_custom_script_clicked(self) -> None:
+        if self._project_dir is None:
+            return
+        dlg = CustomScriptDialog(project_name=self._project_dir.name, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.add_custom_script(dlg.result_script())
+
+    def _on_edit_custom_script_clicked(self, index: int) -> None:
+        if self._project_dir is None or index < 0 or index >= len(self._custom_scripts):
+            return
+        dlg = CustomScriptDialog(
+            project_name=self._project_dir.name,
+            existing=self._custom_scripts[index],
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.update_custom_script(index, dlg.result_script())
+
+    def _on_delete_custom_script_clicked(self, index: int) -> None:
+        if index < 0 or index >= len(self._custom_scripts):
+            return
+        target = self._custom_scripts[index]
+        answer = QMessageBox.question(
+            self,
+            "刪除自訂指令",
+            f"確定要刪除此專案的自訂指令「{target.name}」嗎？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.delete_custom_script(index)
+
+    def _compose_command(self, base_command: Sequence[str]) -> list[str]:
+        return append_extra_args(base_command, self.extra_args_input.text())
 
     def _render_scripts(self) -> None:
         while self._scripts_list_layout.count() > 1:
@@ -252,12 +717,25 @@ class ScriptsEnvView(QWidget):
                 widget.deleteLater()
 
         self._scripts_empty.setVisible(len(self._scripts) == 0)
-        for script in self._scripts:
-            row = QFrame()
-            row.setObjectName("scriptRow")
+        total_rows = len(self._scripts)
+        for row_idx, script in enumerate(self._scripts):
+            row = _DraggableScriptRow(script.script_id, draggable=(total_rows >= 2))
+            row.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            row.customContextMenuRequested.connect(
+                lambda pos, r=row, s=script, i=row_idx, tot=total_rows: (
+                    self._open_script_context_menu(r, pos, s, i, tot)
+                )
+            )
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(10, 8, 10, 8)
             row_layout.setSpacing(8)
+
+            if total_rows >= 2:
+                grip = QLabel("⋮⋮")
+                grip.setObjectName("mutedText")
+                grip.setCursor(Qt.CursorShape.OpenHandCursor)
+                grip.setToolTip("按住拖曳即可調整腳本順序（或右鍵上移／下移）")
+                row_layout.addWidget(grip)
 
             info_col = QVBoxLayout()
             info_col.setSpacing(2)
@@ -266,7 +744,7 @@ class ScriptsEnvView(QWidget):
             name_lbl = QLabel(script.name)
             name_lbl.setObjectName("cardTitle")
             src_badge = QLabel(script.source)
-            src_badge.setObjectName("badgeStack")
+            src_badge.setObjectName("badgeClean" if script.is_custom else "badgeStack")
             top_line.addWidget(name_lbl)
             top_line.addWidget(src_badge)
             top_line.addStretch(1)
@@ -278,17 +756,47 @@ class ScriptsEnvView(QWidget):
             info_col.addWidget(cmd_lbl)
             row_layout.addLayout(info_col, 1)
 
+            if script.source_file is not None:
+                open_cfg_btn = QPushButton("File")
+                open_cfg_btn.setProperty("variant", "icon")
+                open_cfg_btn.setToolTip(f"開啟相關設定檔：{script.source_file.name}")
+                open_cfg_btn.clicked.connect(
+                    lambda _c=False, p=script.source_file: self.open_file_requested.emit(p)
+                )
+                row_layout.addWidget(open_cfg_btn)
+
+            if script.is_custom and script.custom_index is not None:
+                c_idx = script.custom_index
+                edit_btn = QPushButton("Edit")
+                edit_btn.setProperty("variant", "icon")
+                edit_btn.setToolTip("編輯此自訂指令")
+                edit_btn.clicked.connect(
+                    lambda _c=False, idx=c_idx: self._on_edit_custom_script_clicked(idx)
+                )
+                del_btn = QPushButton("✕")
+                del_btn.setProperty("variant", "icon")
+                del_btn.setToolTip("刪除此自訂指令")
+                del_btn.clicked.connect(
+                    lambda _c=False, idx=c_idx: self._on_delete_custom_script_clicked(idx)
+                )
+                row_layout.addWidget(edit_btn)
+                row_layout.addWidget(del_btn)
+
             run_btn = QPushButton("▶ Run")
             if not script.prefer_terminal:
                 run_btn.setProperty("variant", "primary")
             run_btn.clicked.connect(
-                lambda _c=False, cmd=list(script.command): self.run_command_inline(cmd)
+                lambda _c=False, cmd=tuple(script.command): self.run_command_inline(
+                    self._compose_command(cmd)
+                )
             )
             term_btn = QPushButton("↗ Terminal")
             if script.prefer_terminal:
                 term_btn.setProperty("variant", "primary")
             term_btn.clicked.connect(
-                lambda _c=False, cmd=list(script.command): self._emit_run_in_terminal(cmd)
+                lambda _c=False, cmd=tuple(script.command): self._emit_run_in_terminal(
+                    self._compose_command(cmd)
+                )
             )
             row_layout.addWidget(run_btn)
             row_layout.addWidget(term_btn)
@@ -349,9 +857,15 @@ class ScriptsEnvView(QWidget):
             self.status_message.emit("已有指令正在執行中，請先按 ⏹ Stop 中止。", "warning")
             return False
 
-        program = shutil.which(args[0]) or args[0]
+        clean_env = build_clean_project_env(self._project_dir)
+        clean_path = next((v for k, v in clean_env.items() if k.upper() == "PATH"), None)
+        program = shutil.which(args[0], path=clean_path) or shutil.which(args[0]) or args[0]
         proc = QProcess(self)
         proc.setWorkingDirectory(str(self._project_dir))
+        qenv = QProcessEnvironment()
+        for key, val in clean_env.items():
+            qenv.insert(key, val)
+        proc.setProcessEnvironment(qenv)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.readyReadStandardOutput.connect(self._on_process_output)
         proc.finished.connect(self._on_process_finished)

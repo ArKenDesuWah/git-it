@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -116,6 +117,68 @@ def inspect_uv_project(cwd: Path) -> UvProjectInfo:
     )
 
 
+def _is_path_within(candidate: Path, root: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def build_clean_project_env(
+    target_dir: Path | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Strip foreign `VIRTUAL_ENV` (e.g. gitit's own `.venv`) when spawning child processes.
+
+    Prevents `uv` from emitting `VIRTUAL_ENV=... does not match the project environment path`
+    and keeps target-project terminals/scripts isolated from gitit's runtime environment.
+    """
+    source = os.environ if base_env is None else base_env
+    env = dict(source)
+
+    venv_key = next((k for k in env if k.upper() == "VIRTUAL_ENV"), None)
+    if venv_key is None:
+        return env
+
+    venv_raw = env.get(venv_key, "").strip()
+    if not venv_raw:
+        env.pop(venv_key, None)
+        return env
+
+    venv_path = Path(venv_raw)
+    if target_dir is not None and _is_path_within(venv_path, target_dir):
+        return env
+
+    # Remove foreign virtualenv markers
+    for key in list(env):
+        if key.upper() in ("VIRTUAL_ENV", "PYTHONHOME", "__PYVENV_LAUNCHER__"):
+            env.pop(key, None)
+
+    # Also strip `<foreign_venv>/Scripts` and `<foreign_venv>/bin` from PATH
+    path_key = next((k for k in env if k.upper() == "PATH"), None)
+    if path_key is not None and env[path_key]:
+        strip_targets = {
+            os.path.normcase(str(venv_path / "Scripts")),
+            os.path.normcase(str(venv_path / "bin")),
+        }
+        try:
+            resolved_venv = venv_path.resolve()
+            strip_targets.add(os.path.normcase(str(resolved_venv / "Scripts")))
+            strip_targets.add(os.path.normcase(str(resolved_venv / "bin")))
+        except OSError:
+            pass
+        kept = [
+            seg
+            for seg in env[path_key].split(os.pathsep)
+            if os.path.normcase(seg.rstrip("\\/")) not in strip_targets
+        ]
+        env[path_key] = os.pathsep.join(kept)
+
+    return env
+
+
 class UvClient:
     """Encapsulates `uv` CLI commands for a Python project working directory."""
 
@@ -133,6 +196,7 @@ class UvClient:
             result = self._runner(
                 list(cmd),
                 cwd=self.cwd,
+                env=build_clean_project_env(self.cwd),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

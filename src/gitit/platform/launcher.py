@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from gitit.uv_ops import build_clean_project_env
 from gitit.workspace import TerminalProfile, ToolsConfig
 
 
@@ -153,8 +154,12 @@ def _spawn_command(
         expanded = _apply_terminal_title(expanded, resolved_title)
 
     cmd = _resolve_executable(expanded, which=which)
+    spawn_kwargs = _new_console_kwargs(new_console)
+    clean_env = build_clean_project_env(target_dir)
+    if clean_env != dict(os.environ):
+        spawn_kwargs["env"] = clean_env
     try:
-        popen(cmd, cwd=target_dir, **_new_console_kwargs(new_console))
+        popen(cmd, cwd=target_dir, **spawn_kwargs)
     except FileNotFoundError:
         return LaunchResult(
             ok=False,

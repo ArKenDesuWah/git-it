@@ -335,6 +335,22 @@ class ChangesView(QWidget):
         self._busy_label = busy_label if busy else None
         self._refresh_composer_state()
 
+    def set_loading(self, project_name: str = "") -> None:
+        """Show a calm in-place loading state so stale repo changes never mislead."""
+        self._files = []
+        self._updating_list = True
+        try:
+            self.file_list.clear()
+        finally:
+            self._updating_list = False
+        msg = f"正在讀取 {project_name} 的 Git 變更…" if project_name else "正在讀取 Git 變更…"
+        self._clean_label.setText(msg)
+        self._clean_label.setVisible(True)
+        self.file_list.setVisible(False)
+        self.clear_diff_preview()
+        self._refresh_composer_state()
+        self._files_title.setText("CHANGES (LOADING…)")
+
     def set_changes(
         self,
         files: Sequence[ChangedFile],
@@ -390,6 +406,7 @@ class ChangesView(QWidget):
             self._updating_list = False
 
         has_files = len(self._files) > 0
+        self._clean_label.setText("目前工作目錄乾淨，沒有未提交的變更。")
         self._clean_label.setVisible(not has_files)
         self.file_list.setVisible(has_files)
 

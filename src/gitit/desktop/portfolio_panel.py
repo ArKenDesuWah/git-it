@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 
 from PySide6.QtCore import QModelIndex, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import (
@@ -44,6 +45,85 @@ _ROLE_ENTRY = int(Qt.ItemDataRole.UserRole) + 3
 _ROLE_SUMMARY = int(Qt.ItemDataRole.UserRole) + 4
 _ROLE_SYNCING = int(Qt.ItemDataRole.UserRole) + 5
 _PINNED_GROUP_ID = "PINNED"
+
+
+def format_sync_freshness(
+    iso_ts: str | None,
+    *,
+    unsynced_count: int,
+    total_count: int,
+    now: datetime | None = None,
+) -> tuple[str, str]:
+    """Return `(compact_label, detailed_tooltip)` describing how fresh Portfolio statuses are."""
+    if total_count <= 0:
+        return ("尚無專案", "請新增工作區根目錄以掃描專案。")
+
+    if not iso_ts:
+        if unsynced_count > 0:
+            return (
+                f"未全庫同步 · {unsynced_count}/{total_count} 未同步",
+                "目前僅顯示已點選過的專案狀態；點擊 ↻ 或「Sync」即可同步全部專案。",
+            )
+        return (
+            f"全部 {total_count} 個專案皆有本地狀態",
+            "點擊 ↻ 或「Sync」可立即重新檢查全部專案 Git 狀態。",
+        )
+
+    current = now if now is not None else datetime.now().astimezone()
+    try:
+        synced_dt = datetime.fromisoformat(iso_ts)
+        if synced_dt.tzinfo is None:
+            synced_dt = synced_dt.replace(tzinfo=current.tzinfo)
+        delta_sec = max(0.0, (current - synced_dt).total_seconds())
+        exact_str = synced_dt.astimezone(current.tzinfo).strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return (
+            "已載入快取狀態",
+            "點擊 ↻ 或「Sync」可重新同步全部專案 Git 狀態。",
+        )
+
+    if delta_sec < 60:
+        rel = "剛剛"
+    elif delta_sec < 3600:
+        rel = f"{int(delta_sec // 60)} 分鐘前"
+    elif delta_sec < 86400:
+        rel = f"{int(delta_sec // 3600)} 小時前"
+    else:
+        rel = f"{int(delta_sec // 86400)} 天前"
+
+    if unsynced_count > 0:
+        label = f"快取 · {rel}同步（{unsynced_count} 未同步）"
+    else:
+        label = f"上次全庫同步：{rel}"
+
+    tip = (
+        f"最後全庫同步時間：{exact_str}\n"
+        f"已快取：{total_count - unsynced_count}/{total_count} 個專案\n"
+        "提示：點選專案會即時刷新該專案；按 ↻ 或 Ctrl+Shift+R 可同步全部。"
+    )
+    return (label, tip)
+
+
+def _format_project_tooltip(
+    entry: ProjectEntry,
+    summary: RepoSummary | None,
+    *,
+    is_pinned_reorderable: bool = False,
+) -> str:
+    lines = [str(entry.path), f"Category: {entry.category}"]
+    if summary is None:
+        lines.append("Git 狀態：尚未同步（點選專案或右鍵「同步此專案狀態」即可更新）")
+    elif not summary.is_repo:
+        lines.append("Git 狀態：非 Git 倉庫")
+    else:
+        if summary.has_remote:
+            remote_desc = summary.upstream or "origin（已連結遠端，尚未設定 upstream）"
+            lines.append(f"遠端狀態：☁ Remote — {remote_desc}")
+        else:
+            lines.append("遠端狀態：Local only — 僅本機倉庫（尚未 Publish 至 GitHub）")
+    if is_pinned_reorderable:
+        lines.append("提示：可直接拖曳或右鍵調整置頂順序")
+    return "\n".join(lines)
 
 
 def _compute_reordered_keys(
@@ -333,19 +413,45 @@ class PortfolioItemDelegate(QStyledItemDelegate):
         elif not summary.is_repo:
             draw_segment("○ Non-Git", t.text_muted)
         else:
+            # Right-aligned explicit remote/local-only badge on Row 2 for instant clarity
+            badge_font = QFont(option.font)
+            badge_font.setPointSize(7)
+            badge_font.setBold(not summary.has_remote)
+            badge_fm = QFontMetrics(badge_font)
+            if summary.has_remote:
+                badge_text = "☁ Remote"
+                badge_bg = QColor(t.accent_soft_bg)
+                badge_border = None
+                badge_fg = QColor(t.status_info)
+            else:
+                badge_text = "Local only"
+                badge_bg = QColor(t.bg_elevated)
+                badge_border = QColor(t.border_strong)
+                badge_fg = QColor(t.text_secondary)
+
+            badge_w = badge_fm.horizontalAdvance(badge_text) + 10
+            badge_h = 16
+            badge_rect = QRect(pad_r - badge_w, bot_y + 1, badge_w, badge_h)
+            max_x = badge_rect.left() - 6
+
+            painter.setBrush(badge_bg)
+            painter.setPen(QPen(badge_border, 1) if badge_border is not None else Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(badge_rect, 3, 3)
+            painter.setFont(badge_font)
+            painter.setPen(badge_fg)
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+
             branch = summary.branch or ("(0 commits)" if not summary.has_commits else "detached")
             draw_segment(branch, t.text_secondary)
-            draw_segment("  ·  ", t.text_muted)
+            draw_segment(" · ", t.text_muted)
             if summary.changed_count > 0:
                 draw_segment(f"● {summary.changed_count} changed", t.status_warning, bold=True)
             else:
                 draw_segment("● clean", t.status_success)
             if summary.ahead > 0:
-                draw_segment(f"  ↑{summary.ahead}", t.status_info, bold=True)
+                draw_segment(f" ↑{summary.ahead}", t.status_info, bold=True)
             if summary.behind > 0:
-                draw_segment(f"  ↓{summary.behind}", t.status_danger, bold=True)
-            if not summary.has_remote:
-                draw_segment("  local", t.text_muted)
+                draw_segment(f" ↓{summary.behind}", t.status_danger, bold=True)
 
         painter.restore()
 
@@ -381,6 +487,8 @@ class PortfolioPanel(QFrame):
         self._categories: list[CategoryDef] = []
         self._summaries: dict[str, RepoSummary] = {}
         self._syncing_keys: set[str] = set()
+        self._last_synced_at: str | None = None
+        self._sync_in_progress = False
         self._root_count = 0
         self._selected_key: str | None = None
         self._collapsed: set[str] = set()
@@ -399,17 +507,17 @@ class PortfolioPanel(QFrame):
         header_row.addStretch(1)
 
         self._refresh_btn = QPushButton("↻")
+        self._refresh_btn.setProperty("variant", "icon")
         self._refresh_btn.setToolTip(
             "同步整個工作區：重新掃描資料夾並更新全部專案 Git 狀態 (Ctrl+Shift+R)"
         )
-        self._refresh_btn.setFixedWidth(34)
         self._refresh_btn.clicked.connect(self.refresh_requested.emit)
         header_row.addWidget(self._refresh_btn)
 
         self._add_btn = QPushButton("+")
         self._add_btn.setProperty("variant", "primary")
         self._add_btn.setToolTip("建立新專案、Clone GitHub 倉庫或新增工作區根目錄")
-        self._add_btn.setFixedWidth(34)
+        self._add_btn.setMinimumWidth(46)
         add_menu = QMenu(self._add_btn)
         add_menu.addAction("✨ 新建專案 (Init Wizard)", self.init_project_requested.emit)
         add_menu.addAction("📥 Clone GitHub 專案", self.clone_project_requested.emit)
@@ -451,6 +559,20 @@ class PortfolioPanel(QFrame):
             chip_row.addWidget(btn)
         chip_row.addStretch(1)
         layout.addLayout(chip_row)
+
+        # Calm Sync Freshness Bar (answers "are my cached statuses up to date?" at a glance)
+        freshness_row = QHBoxLayout()
+        freshness_row.setContentsMargins(2, 0, 2, 0)
+        freshness_row.setSpacing(6)
+        self._freshness_label = QLabel("未全庫同步")
+        self._freshness_label.setObjectName("mutedText")
+        self._sync_now_btn = QPushButton("Sync")
+        self._sync_now_btn.setProperty("variant", "link")
+        self._sync_now_btn.setToolTip("立即同步全部專案 Git 狀態 (Ctrl+Shift+R)")
+        self._sync_now_btn.clicked.connect(self.refresh_requested.emit)
+        freshness_row.addWidget(self._freshness_label, 1)
+        freshness_row.addWidget(self._sync_now_btn)
+        layout.addLayout(freshness_row)
 
         # Empty state card
         self._empty_box = QFrame()
@@ -513,20 +635,52 @@ class PortfolioPanel(QFrame):
     def set_collapsed_categories(self, labels: Sequence[str]) -> None:
         self._collapsed = set(labels)
 
-    def preload_summaries(self, summaries: dict[str, RepoSummary]) -> None:
+    def preload_summaries(
+        self,
+        summaries: dict[str, RepoSummary],
+        *,
+        last_synced_at: str | None = None,
+    ) -> None:
         """Seed cached Git summaries before rendering so startup needs zero mass re-fetch."""
         self._summaries.update(summaries)
+        if last_synced_at is not None:
+            self._last_synced_at = last_synced_at
+        self._update_freshness_banner()
+
+    def set_last_synced_at(self, iso_ts: str | None) -> None:
+        """Record timestamp of the most recent full library sync and update freshness display."""
+        self._last_synced_at = iso_ts
+        self._update_freshness_banner()
 
     def cached_summaries(self) -> dict[str, RepoSummary]:
         """Return a snapshot of all currently known project summaries."""
         return dict(self._summaries)
 
     def set_sync_progress(self, done: int, total: int) -> None:
-        """Display calm footer sync progress while user-initiated full library sync runs."""
+        """Display calm sync progress while user-initiated full library sync runs."""
         if total > 0 and done < total:
+            self._sync_in_progress = True
+            self._freshness_label.setText(f"Syncing {done}/{total}…")
+            self._sync_now_btn.setEnabled(False)
             self._footer_label.setText(f"Syncing {done}/{total}…")
         else:
+            self._sync_in_progress = False
+            self._sync_now_btn.setEnabled(True)
             self._footer_label.setText(f"{self._root_count} roots · {len(self._projects)} projects")
+            self._update_freshness_banner()
+
+    def _update_freshness_banner(self) -> None:
+        if self._sync_in_progress:
+            return
+        total = len(self._projects)
+        unsynced = sum(1 for p in self._projects if p.key not in self._summaries)
+        label, tip = format_sync_freshness(
+            self._last_synced_at,
+            unsynced_count=unsynced,
+            total_count=total,
+        )
+        self._freshness_label.setText(label)
+        self._freshness_label.setToolTip(tip)
 
     def set_project_syncing(self, project_key: str, syncing: bool) -> None:
         """Mark a single project row as actively syncing (used only during user-requested sync)."""
@@ -562,12 +716,14 @@ class PortfolioPanel(QFrame):
         self._empty_box.setVisible(len(self._projects) == 0)
         self.tree.setVisible(len(self._projects) > 0)
         self._update_filter_counts()
+        self._update_freshness_banner()
         self._rebuild_tree(preserve_scroll=preserve_scroll)
 
     def update_project_summary(self, project_key: str, summary: RepoSummary) -> None:
         self._summaries[project_key] = summary
         self._syncing_keys.discard(project_key)
         self._update_filter_counts()
+        self._update_freshness_banner()
         if self._active_filter in ("dirty", "sync"):
             self._rebuild_tree(preserve_scroll=True)
             return
@@ -691,6 +847,20 @@ class PortfolioPanel(QFrame):
                 if item is not None and item.data(0, _ROLE_PROJECT_KEY) == project_key:
                     item.setData(0, _ROLE_SUMMARY, summary)
                     item.setData(0, _ROLE_SYNCING, False)
+                    entry = item.data(0, _ROLE_ENTRY)
+                    if isinstance(entry, ProjectEntry):
+                        is_pinned_reorder = (
+                            group.data(0, _ROLE_CATEGORY_LABEL) == _PINNED_GROUP_ID
+                            and group.childCount() >= 2
+                        )
+                        item.setToolTip(
+                            0,
+                            _format_project_tooltip(
+                                entry,
+                                summary,
+                                is_pinned_reorderable=is_pinned_reorder,
+                            ),
+                        )
         self.tree.viewport().update()
 
     def _rebuild_tree(self, *, preserve_scroll: bool = True) -> None:
@@ -749,14 +919,19 @@ class PortfolioPanel(QFrame):
             child.setFlags(child_flags)
             child.setData(0, _ROLE_PROJECT_KEY, entry.key)
             child.setData(0, _ROLE_ENTRY, entry)
-            if entry.key in self._summaries:
-                child.setData(0, _ROLE_SUMMARY, self._summaries[entry.key])
+            summary = self._summaries.get(entry.key)
+            if summary is not None:
+                child.setData(0, _ROLE_SUMMARY, summary)
             if entry.key in self._syncing_keys:
                 child.setData(0, _ROLE_SYNCING, True)
-            tip = f"{entry.path}\nCategory: {entry.category}"
-            if is_pinned_group and len(entries) >= 2:
-                tip += "\n提示：可直接拖曳或右鍵調整置頂順序"
-            child.setToolTip(0, tip)
+            child.setToolTip(
+                0,
+                _format_project_tooltip(
+                    entry,
+                    summary,
+                    is_pinned_reorderable=(is_pinned_group and len(entries) >= 2),
+                ),
+            )
             group_item.addChild(child)
 
         group_item.setExpanded(group_id not in self._collapsed)

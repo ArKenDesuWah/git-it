@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from gitit.scripts_ops import discover_project_scripts
+from gitit.scripts_ops import append_extra_args, discover_project_scripts, parse_command_args
+from gitit.workspace import CustomScriptDef
 
 
 def test_discover_pyproject_scripts_custom_aliases_and_dev_shortcuts(tmp_path: Path) -> None:
@@ -83,3 +84,62 @@ def test_discover_package_json_respects_pnpm_and_npm_lockfiles(tmp_path: Path) -
     pnpm_scripts = {s.name: s for s in discover_project_scripts(pnpm_proj)}
     assert pnpm_scripts["test"].command == ("pnpm", "run", "test")
     assert pnpm_scripts["test"].source == "pnpm"
+
+
+def test_parse_command_args_extra_args_and_custom_scripts_priority(tmp_path: Path) -> None:
+    assert parse_command_args('uv run scribe --dev --name "my book"') == (
+        "uv",
+        "run",
+        "scribe",
+        "--dev",
+        "--name",
+        "my book",
+    )
+    assert append_extra_args(("uv", "run", "scribe"), "--dev --port 8080") == [
+        "uv",
+        "run",
+        "scribe",
+        "--dev",
+        "--port",
+        "8080",
+    ]
+    assert append_extra_args(("npm", "run", "dev"), "--port 3000") == [
+        "npm",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "3000",
+    ]
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "scribe"\nversion = "0.1.0"\n'
+        '[project.scripts]\nscribe = "scribe.cli:main"\n',
+        encoding="utf-8",
+    )
+    custom = (
+        CustomScriptDef(
+            name="dev",
+            command=("uv", "run", "scribe", "--dev"),
+            prefer_terminal=True,
+        ),
+    )
+    cfg_path = tmp_path / "workspace.json"
+    found = discover_project_scripts(tmp_path, custom_scripts=custom, config_path=cfg_path)
+    assert found[0].name == "dev"
+    assert found[0].source == "custom"
+    assert found[0].is_custom is True
+    assert found[0].custom_index == 0
+    assert found[0].source_file == cfg_path
+    assert found[0].command == ("uv", "run", "scribe", "--dev")
+    scribe_entry = next(s for s in found if s.name == "scribe" and not s.is_custom)
+    assert scribe_entry.source_file == tmp_path / "pyproject.toml"
+
+    # Custom script_order can reorder auto-discovered and custom scripts freely
+    reordered = discover_project_scripts(
+        tmp_path,
+        custom_scripts=custom,
+        script_order=(scribe_entry.script_id, found[0].script_id),
+        config_path=cfg_path,
+    )
+    assert [s.name for s in reordered[:2]] == ["scribe", "dev"]

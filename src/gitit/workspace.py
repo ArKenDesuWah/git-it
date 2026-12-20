@@ -82,12 +82,23 @@ class CategoryDef:
 
 
 @dataclass(frozen=True)
+class CustomScriptDef:
+    """User-defined per-project runnable script persisted in workspace.json."""
+
+    name: str
+    command: tuple[str, ...]
+    prefer_terminal: bool = False
+
+
+@dataclass(frozen=True)
 class ProjectOverride:
     """Non-destructive per-project UI overrides (never moves files on disk)."""
 
     category: str | None = None
     pinned: bool = False
     hidden: bool = False
+    custom_scripts: tuple[CustomScriptDef, ...] = ()
+    script_order: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -405,6 +416,62 @@ def reorder_pinned_projects(
     )
 
 
+def get_project_custom_scripts(
+    config: WorkspaceConfig,
+    project_key: str,
+) -> tuple[CustomScriptDef, ...]:
+    """Return user-defined custom scripts persisted for a specific project."""
+    key = normalize_project_key(project_key)
+    ov = config.project_overrides.get(key)
+    return ov.custom_scripts if ov is not None else ()
+
+
+def set_project_custom_scripts(
+    config: WorkspaceConfig,
+    project_key: str,
+    scripts: Sequence[CustomScriptDef],
+) -> WorkspaceConfig:
+    """Replace the user-defined custom scripts for a project without modifying project files."""
+    key = normalize_project_key(project_key)
+    cleaned = tuple(
+        CustomScriptDef(
+            name=s.name.strip(),
+            command=tuple(tok for tok in s.command if tok.strip()),
+            prefer_terminal=bool(s.prefer_terminal),
+        )
+        for s in scripts
+        if s.name.strip() and any(tok.strip() for tok in s.command)
+    )
+    overrides = dict(config.project_overrides)
+    existing = overrides.get(key, ProjectOverride())
+    overrides[key] = replace(existing, custom_scripts=cleaned)
+    return replace(config, project_overrides=overrides)
+
+
+def get_project_script_order(
+    config: WorkspaceConfig,
+    project_key: str,
+) -> tuple[str, ...]:
+    """Return user-customized display order of script IDs for a project."""
+    key = normalize_project_key(project_key)
+    ov = config.project_overrides.get(key)
+    return ov.script_order if ov is not None else ()
+
+
+def set_project_script_order(
+    config: WorkspaceConfig,
+    project_key: str,
+    ordered_ids: Sequence[str],
+) -> WorkspaceConfig:
+    """Persist custom display order of script IDs for a project."""
+    key = normalize_project_key(project_key)
+    deduped = tuple(dict.fromkeys(str(item).strip() for item in ordered_ids if str(item).strip()))
+    overrides = dict(config.project_overrides)
+    existing = overrides.get(key, ProjectOverride())
+    overrides[key] = replace(existing, script_order=deduped)
+    return replace(config, project_overrides=overrides)
+
+
 def _sort_projects(entries: Sequence[ProjectEntry], config: WorkspaceConfig) -> list[ProjectEntry]:
     cat_rank = {
         cat.label: idx
@@ -638,10 +705,28 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
             clean_cat = (
                 str(cat_val).strip() if isinstance(cat_val, str) and cat_val.strip() else None
             )
+            raw_scripts = item.get("customScripts")
+            custom_scripts: list[CustomScriptDef] = []
+            if isinstance(raw_scripts, list):
+                for s_item in raw_scripts:
+                    if not isinstance(s_item, dict):
+                        continue
+                    s_name = str(s_item.get("name") or "").strip()
+                    s_cmd = _str_list_allow_empty(s_item.get("command"), ())
+                    if s_name and s_cmd:
+                        custom_scripts.append(
+                            CustomScriptDef(
+                                name=s_name,
+                                command=s_cmd,
+                                prefer_terminal=bool(s_item.get("preferTerminal", False)),
+                            )
+                        )
             overrides[key] = ProjectOverride(
                 category=clean_cat,
                 pinned=bool(item.get("pinned", False)),
                 hidden=bool(item.get("hidden", False)),
+                custom_scripts=tuple(custom_scripts),
+                script_order=_str_list_allow_empty(item.get("scriptOrder"), ()),
             )
 
     raw_tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
@@ -722,6 +807,21 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
                 "category": ov.category,
                 "pinned": ov.pinned,
                 "hidden": ov.hidden,
+                **(
+                    {
+                        "customScripts": [
+                            {
+                                "name": s.name,
+                                "command": list(s.command),
+                                "preferTerminal": s.prefer_terminal,
+                            }
+                            for s in ov.custom_scripts
+                        ]
+                    }
+                    if ov.custom_scripts
+                    else {}
+                ),
+                **({"scriptOrder": list(ov.script_order)} if ov.script_order else {}),
             }
             for key, ov in sorted(config.project_overrides.items())
         },
@@ -794,6 +894,14 @@ def save_workspace_config(
     return target
 
 
+@dataclass(frozen=True)
+class StatusCacheSnapshot:
+    """Loaded status cache with optional ISO-8601 timestamp of last full library sync."""
+
+    summaries: dict[str, RepoSummary]
+    last_synced_at: str | None = None
+
+
 def get_status_cache_path(
     config_path: Path | None = None,
     *,
@@ -806,19 +914,23 @@ def get_status_cache_path(
     return base_dir / "status_cache.json"
 
 
-def load_status_cache(path: Path) -> dict[str, RepoSummary]:
-    """Load cached RepoSummary entries, degrading silently to an empty dict on any error."""
+def load_status_cache_snapshot(path: Path) -> StatusCacheSnapshot:
+    """Load cached RepoSummary entries + last full sync timestamp, degrading silently on error."""
     if not path.is_file():
-        return {}
+        return StatusCacheSnapshot(summaries={}, last_synced_at=None)
     try:
         parsed = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {}
+        return StatusCacheSnapshot(summaries={}, last_synced_at=None)
     if not isinstance(parsed, dict):
-        return {}
+        return StatusCacheSnapshot(summaries={}, last_synced_at=None)
+
+    raw_ts = parsed.get("lastSyncedAt")
+    last_synced_at = str(raw_ts).strip() if isinstance(raw_ts, str) and raw_ts.strip() else None
+
     raw_items = parsed.get("summaries")
     if not isinstance(raw_items, dict):
-        return {}
+        return StatusCacheSnapshot(summaries={}, last_synced_at=last_synced_at)
 
     result: dict[str, RepoSummary] = {}
     for raw_key, item in raw_items.items():
@@ -842,16 +954,27 @@ def load_status_cache(path: Path) -> dict[str, RepoSummary]:
             )
         except (TypeError, ValueError):
             continue
-    return result
+    return StatusCacheSnapshot(summaries=result, last_synced_at=last_synced_at)
 
 
-def save_status_cache(summaries: dict[str, RepoSummary], path: Path) -> Path:
+def load_status_cache(path: Path) -> dict[str, RepoSummary]:
+    """Load cached RepoSummary entries, degrading silently to an empty dict on any error."""
+    return load_status_cache_snapshot(path).summaries
+
+
+def save_status_cache(
+    summaries: dict[str, RepoSummary],
+    path: Path,
+    *,
+    last_synced_at: str | None = None,
+) -> Path:
     """Persist Portfolio Git summaries atomically for instant Playnite-style startup."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = (
         json.dumps(
             {
                 "schemaVersion": WORKSPACE_SCHEMA_VERSION,
+                "lastSyncedAt": last_synced_at,
                 "summaries": {
                     key: {
                         "isRepo": s.is_repo,

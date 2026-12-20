@@ -9,6 +9,7 @@ from gitit.git_ops import RepoSummary
 from gitit.workspace import (
     AppearanceConfig,
     CategoryDef,
+    CustomScriptDef,
     ProjectOverride,
     RootScanMode,
     TerminalProfile,
@@ -19,15 +20,20 @@ from gitit.workspace import (
     detect_stack_tags,
     discover_workspace,
     find_matching_projects,
+    get_project_custom_scripts,
+    get_project_script_order,
     list_effective_categories,
     load_status_cache,
+    load_status_cache_snapshot,
     load_workspace_config,
     normalize_project_key,
     record_recent_project,
     reorder_pinned_projects,
     save_status_cache,
     save_workspace_config,
+    set_project_custom_scripts,
     set_project_pinned,
+    set_project_script_order,
 )
 
 
@@ -325,10 +331,36 @@ def test_status_cache_roundtrip_and_corrupt_fallback(tmp_path: Path) -> None:
         key_b: RepoSummary(is_repo=False),
     }
 
-    save_status_cache(summaries, cache_path)
+    save_status_cache(summaries, cache_path, last_synced_at="2026-12-20T20:00:00+08:00")
     loaded = load_status_cache(cache_path)
     assert loaded == summaries
+    snap = load_status_cache_snapshot(cache_path)
+    assert snap.summaries == summaries
+    assert snap.last_synced_at == "2026-12-20T20:00:00+08:00"
 
     # Corrupt cache degrades silently to empty dict
     cache_path.write_text("{corrupt", encoding="utf-8")
     assert load_status_cache(cache_path) == {}
+
+
+def test_project_custom_scripts_roundtrip_in_workspace_json(tmp_path: Path) -> None:
+    proj = tmp_path / "scribe"
+    key = normalize_project_key(proj)
+    scripts = (
+        CustomScriptDef(
+            name="dev",
+            command=("uv", "run", "scribe", "--dev"),
+            prefer_terminal=True,
+        ),
+    )
+    cfg = set_project_custom_scripts(WorkspaceConfig(), key, scripts)
+    cfg = set_project_script_order(cfg, key, ["project.scripts:scribe", "custom:dev"])
+    assert get_project_custom_scripts(cfg, key) == scripts
+    assert get_project_script_order(cfg, key) == ("project.scripts:scribe", "custom:dev")
+
+    cfg_path = tmp_path / "workspace.json"
+    save_workspace_config(cfg, cfg_path)
+    loaded, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    assert get_project_custom_scripts(loaded, key) == scripts
+    assert get_project_script_order(loaded, key) == ("project.scripts:scribe", "custom:dev")

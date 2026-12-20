@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import shlex
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from gitit.uv_ops import inspect_uv_project
+from gitit.workspace import CustomScriptDef, get_workspace_config_path
 
 _SCRIPT_FILE_RUNNERS: dict[str, tuple[str, ...]] = {
     ".py": ("python",),
@@ -26,14 +28,56 @@ class ProjectScript:
     """A single runnable project script with safe list-argument command."""
 
     name: str
-    source: str  # e.g. "pyproject", "tool.gitit", "uv shortcut", "npm", "pnpm", "scripts/"
+    source: str  # e.g. "custom", "pyproject", "tool.gitit", "uv shortcut", "npm", "scripts/"
     command: tuple[str, ...]
     description: str = ""
     prefer_terminal: bool = False
+    is_custom: bool = False
+    custom_index: int | None = None
+    source_file: Path | None = None
+
+    @property
+    def script_id(self) -> str:
+        return f"{self.source}:{self.name}"
 
     @property
     def command_display(self) -> str:
         return " ".join(self.command)
+
+
+def parse_command_args(raw: str) -> tuple[str, ...]:
+    """Safely split a user-entered command or extra-args string into list arguments."""
+    clean = raw.strip()
+    if not clean:
+        return ()
+    try:
+        tokens = shlex.split(clean, posix=False)
+    except ValueError:
+        tokens = clean.split()
+    result: list[str] = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
+        if tok:
+            result.append(tok)
+    return tuple(result)
+
+
+def append_extra_args(command: Sequence[str], extra_args: str) -> list[str]:
+    """Append parsed extra CLI arguments to a base command safely (handling `npm run --`)."""
+    base = [str(part) for part in command if str(part)]
+    extras = list(parse_command_args(extra_args))
+    if not extras:
+        return base
+    if (
+        len(base) >= 2
+        and base[0].lower() == "npm"
+        and base[1].lower() == "run"
+        and "--" not in base
+        and extras[0] != "--"
+    ):
+        return [*base, "--", *extras]
+    return [*base, *extras]
 
 
 def _detect_node_runner(project_dir: Path) -> str:
@@ -93,6 +137,7 @@ def _discover_pyproject_scripts(project_dir: Path) -> list[ProjectScript]:
                 command=cmd,
                 description="自訂 [tool.gitit.scripts]",
                 prefer_terminal=clean_name.lower() in ("dev", "serve", "watch", "preview"),
+                source_file=pyproject,
             )
         )
 
@@ -114,6 +159,7 @@ def _discover_pyproject_scripts(project_dir: Path) -> list[ProjectScript]:
                     command=("uv", "run", clean_name),
                     description=str(target),
                     prefer_terminal=(sec_key == "scripts"),
+                    source_file=pyproject,
                 )
             )
 
@@ -129,6 +175,7 @@ def _discover_pyproject_scripts(project_dir: Path) -> list[ProjectScript]:
                 source="uv shortcut",
                 command=("uv", "run", "pytest", "-v"),
                 description="執行 pytest 測試套件",
+                source_file=pyproject,
             )
         )
     if "ruff" in all_deps:
@@ -140,6 +187,7 @@ def _discover_pyproject_scripts(project_dir: Path) -> list[ProjectScript]:
                     source="uv shortcut",
                     command=("uv", "run", "ruff", "check", "."),
                     description="執行 ruff 靜態檢查",
+                    source_file=pyproject,
                 )
             )
         if "format-check" not in seen_names:
@@ -150,6 +198,7 @@ def _discover_pyproject_scripts(project_dir: Path) -> list[ProjectScript]:
                     source="uv shortcut",
                     command=("uv", "run", "ruff", "format", "--check", "."),
                     description="檢查 ruff 程式碼格式",
+                    source_file=pyproject,
                 )
             )
 
@@ -172,6 +221,7 @@ def _discover_pyproject_scripts(project_dir: Path) -> list[ProjectScript]:
                         f"packaging/{spec_file.name}",
                     ),
                     description=f"使用 PyInstaller 打包 {spec_file.name}",
+                    source_file=spec_file,
                 )
             )
 
@@ -208,6 +258,7 @@ def _discover_package_json_scripts(project_dir: Path) -> list[ProjectScript]:
                 command=cmd,
                 description=str(body).strip(),
                 prefer_terminal=any(k in lower for k in ("dev", "watch", "preview", "serve")),
+                source_file=pkg_path,
             )
         )
     return found
@@ -242,17 +293,40 @@ def _discover_scripts_folder(project_dir: Path, *, is_uv_project: bool) -> list[
                 source="scripts/",
                 command=cmd,
                 description=f"專案腳本檔 {item.name}",
+                source_file=item,
             )
         )
     return found
 
 
-def discover_project_scripts(project_dir: Path) -> list[ProjectScript]:
-    """Discover runnable scripts from `pyproject.toml`, `package.json`, and `scripts/`."""
+def discover_project_scripts(
+    project_dir: Path,
+    *,
+    custom_scripts: Sequence[CustomScriptDef] = (),
+    script_order: Sequence[str] = (),
+    config_path: Path | None = None,
+) -> list[ProjectScript]:
+    """Discover runnable scripts from custom overrides, pyproject.toml, package.json & scripts/."""
     if not project_dir.is_dir():
         return []
 
+    resolved_cfg = config_path if config_path is not None else get_workspace_config_path()
     scripts: list[ProjectScript] = []
+    for idx, custom in enumerate(custom_scripts):
+        if not custom.name.strip() or not custom.command:
+            continue
+        scripts.append(
+            ProjectScript(
+                name=custom.name.strip(),
+                source="custom",
+                command=tuple(custom.command),
+                description="gitit 本機自訂指令（存於 workspace.json，不修改專案檔案）",
+                prefer_terminal=custom.prefer_terminal,
+                is_custom=True,
+                custom_index=idx,
+                source_file=resolved_cfg,
+            )
+        )
     scripts.extend(_discover_pyproject_scripts(project_dir))
     scripts.extend(_discover_package_json_scripts(project_dir))
     scripts.extend(
@@ -261,4 +335,17 @@ def discover_project_scripts(project_dir: Path) -> list[ProjectScript]:
             is_uv_project=(project_dir / "pyproject.toml").is_file(),
         )
     )
+    if script_order:
+        rank = {sid: idx for idx, sid in enumerate(script_order)}
+        scripts = [
+            script
+            for _, script in sorted(
+                enumerate(scripts),
+                key=lambda pair: (
+                    0 if pair[1].script_id in rank else 1,
+                    rank.get(pair[1].script_id, 10_000),
+                    pair[0],
+                ),
+            )
+        ]
     return scripts
