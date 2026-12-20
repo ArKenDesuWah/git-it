@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from gitit.git_ops import RepoSummary
 from gitit.workspace import (
     AppearanceConfig,
     CategoryDef,
@@ -19,10 +20,12 @@ from gitit.workspace import (
     discover_workspace,
     find_matching_projects,
     list_effective_categories,
+    load_status_cache,
     load_workspace_config,
     normalize_project_key,
     record_recent_project,
     reorder_pinned_projects,
+    save_status_cache,
     save_workspace_config,
     set_project_pinned,
 )
@@ -301,3 +304,31 @@ def test_pinned_order_persistence_and_reordering(tmp_path: Path) -> None:
     updated = apply_config_to_projects(res.projects, unpinned_cfg)
     assert [p.name for p in updated if p.pinned] == ["gamma", "alpha"]
     assert normalize_project_key(p_b) not in unpinned_cfg.ui_state.pinned_order
+
+
+def test_status_cache_roundtrip_and_corrupt_fallback(tmp_path: Path) -> None:
+    cache_path = tmp_path / "status_cache.json"
+    key_a = normalize_project_key(tmp_path / "alpha")
+    key_b = normalize_project_key(tmp_path / "beta")
+    summaries = {
+        key_a: RepoSummary(
+            is_repo=True,
+            has_commits=True,
+            branch="main",
+            has_remote=True,
+            upstream="origin/main",
+            ahead=2,
+            behind=1,
+            changed_count=3,
+            staged_count=1,
+        ),
+        key_b: RepoSummary(is_repo=False),
+    }
+
+    save_status_cache(summaries, cache_path)
+    loaded = load_status_cache(cache_path)
+    assert loaded == summaries
+
+    # Corrupt cache degrades silently to empty dict
+    cache_path.write_text("{corrupt", encoding="utf-8")
+    assert load_status_cache(cache_path) == {}

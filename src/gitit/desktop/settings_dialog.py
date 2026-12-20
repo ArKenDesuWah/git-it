@@ -201,6 +201,12 @@ class SettingsDialog(QDialog):
         self._focus_refresh_check = QCheckBox("視窗重新聚焦時自動刷新目前專案（500ms 防抖）")
         self._focus_refresh_check.setChecked(self._base_config.appearance.refresh_on_focus)
         form.addRow("", self._focus_refresh_check)
+
+        self._startup_sync_check = QCheckBox(
+            "啟動時自動同步全部專案 Git 狀態（預設關閉，改由手動點擊 ↻ 同步或點選專案時更新）"
+        )
+        self._startup_sync_check.setChecked(self._base_config.appearance.sync_portfolio_on_startup)
+        form.addRow("", self._startup_sync_check)
         layout.addLayout(form)
 
         note = QFrame()
@@ -248,7 +254,8 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
 
         hint = QLabel(
-            "使用 {path} 代表專案資料夾路徑；所有外部指令均採安全陣列參數啟動"
+            "使用 {path} 代表專案路徑、{name} 或 {title} 代表終端機標題"
+            "（未指定時會自動套用專案名稱）；所有外部指令均採安全陣列參數啟動"
             "（不使用 shell=True）。"
         )
         hint.setObjectName("mutedText")
@@ -458,6 +465,7 @@ class SettingsDialog(QDialog):
                 active_theme_id=str(self._theme_combo.currentData() or "workbench-dark"),
                 external_theme_pack_path=pack_raw,
                 refresh_on_focus=self._focus_refresh_check.isChecked(),
+                sync_portfolio_on_startup=self._startup_sync_check.isChecked(),
             ),
             ui_state=self._base_config.ui_state,
         )

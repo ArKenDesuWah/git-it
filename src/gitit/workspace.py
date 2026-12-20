@@ -13,6 +13,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from gitit.git_ops import RepoSummary
+
 WORKSPACE_SCHEMA_VERSION = 1
 DEFAULT_CATEGORY = "General"
 DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
@@ -108,6 +110,7 @@ class AppearanceConfig:
     active_theme_id: str = "workbench-dark"
     external_theme_pack_path: str | None = None
     refresh_on_focus: bool = True
+    sync_portfolio_on_startup: bool = False
 
 
 @dataclass(frozen=True)
@@ -665,6 +668,7 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
         or "workbench-dark",
         external_theme_pack_path=clean_pack,
         refresh_on_focus=bool(raw_app.get("refreshOnFocus", True)),
+        sync_portfolio_on_startup=bool(raw_app.get("syncPortfolioOnStartup", False)),
     )
 
     raw_ui = data.get("uiState") if isinstance(data.get("uiState"), dict) else {}
@@ -734,6 +738,7 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
             "activeThemeId": config.appearance.active_theme_id,
             "externalThemePackPath": config.appearance.external_theme_pack_path,
             "refreshOnFocus": config.appearance.refresh_on_focus,
+            "syncPortfolioOnStartup": config.appearance.sync_portfolio_on_startup,
         },
         "uiState": {
             "lastSelectedProject": config.ui_state.last_selected_project,
@@ -787,3 +792,94 @@ def save_workspace_config(
             tmp_path.unlink(missing_ok=True)
         raise
     return target
+
+
+def get_status_cache_path(
+    config_path: Path | None = None,
+    *,
+    home: Path | None = None,
+) -> Path:
+    """Return the disposable local cache path for last-synced Portfolio Git summaries."""
+    base_dir = (
+        config_path.parent if config_path is not None else get_workspace_config_path(home).parent
+    )
+    return base_dir / "status_cache.json"
+
+
+def load_status_cache(path: Path) -> dict[str, RepoSummary]:
+    """Load cached RepoSummary entries, degrading silently to an empty dict on any error."""
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    raw_items = parsed.get("summaries")
+    if not isinstance(raw_items, dict):
+        return {}
+
+    result: dict[str, RepoSummary] = {}
+    for raw_key, item in raw_items.items():
+        if not isinstance(raw_key, str) or not isinstance(item, dict):
+            continue
+        upstream = item.get("upstream")
+        clean_upstream = (
+            str(upstream).strip() if isinstance(upstream, str) and upstream.strip() else None
+        )
+        try:
+            result[normalize_project_key(raw_key)] = RepoSummary(
+                is_repo=bool(item.get("isRepo", False)),
+                has_commits=bool(item.get("hasCommits", False)),
+                branch=str(item.get("branch") or ""),
+                has_remote=bool(item.get("hasRemote", False)),
+                upstream=clean_upstream,
+                ahead=int(item.get("ahead", 0)),
+                behind=int(item.get("behind", 0)),
+                changed_count=int(item.get("changedCount", 0)),
+                staged_count=int(item.get("stagedCount", 0)),
+            )
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def save_status_cache(summaries: dict[str, RepoSummary], path: Path) -> Path:
+    """Persist Portfolio Git summaries atomically for instant Playnite-style startup."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (
+        json.dumps(
+            {
+                "schemaVersion": WORKSPACE_SCHEMA_VERSION,
+                "summaries": {
+                    key: {
+                        "isRepo": s.is_repo,
+                        "hasCommits": s.has_commits,
+                        "branch": s.branch,
+                        "hasRemote": s.has_remote,
+                        "upstream": s.upstream,
+                        "ahead": s.ahead,
+                        "behind": s.behind,
+                        "changedCount": s.changed_count,
+                        "stagedCount": s.staged_count,
+                    }
+                    for key, s in sorted(summaries.items())
+                },
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=".status-cache-", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return path

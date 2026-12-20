@@ -42,6 +42,7 @@ _ROLE_PROJECT_KEY = int(Qt.ItemDataRole.UserRole) + 1
 _ROLE_CATEGORY_LABEL = int(Qt.ItemDataRole.UserRole) + 2
 _ROLE_ENTRY = int(Qt.ItemDataRole.UserRole) + 3
 _ROLE_SUMMARY = int(Qt.ItemDataRole.UserRole) + 4
+_ROLE_SYNCING = int(Qt.ItemDataRole.UserRole) + 5
 _PINNED_GROUP_ID = "PINNED"
 
 
@@ -204,11 +205,13 @@ class PortfolioItemDelegate(QStyledItemDelegate):
             )
             return
         summary = index.data(_ROLE_SUMMARY)
+        syncing = bool(index.data(_ROLE_SYNCING))
         self._paint_project(
             painter,
             option,
             entry,
             summary if isinstance(summary, RepoSummary) else None,
+            syncing=syncing,
         )
 
     def _paint_category(
@@ -233,6 +236,8 @@ class PortfolioItemDelegate(QStyledItemDelegate):
         option: QStyleOptionViewItem,
         entry: ProjectEntry,
         summary: RepoSummary | None,
+        *,
+        syncing: bool = False,
     ) -> None:
         t = self._tokens
         painter.save()
@@ -321,8 +326,10 @@ class PortfolioItemDelegate(QStyledItemDelegate):
             )
             x += min(w, avail)
 
-        if summary is None:
-            draw_segment("scanning…", t.text_muted)
+        if syncing and summary is None:
+            draw_segment("syncing…", t.text_muted)
+        elif summary is None:
+            draw_segment("○ 未同步", t.text_muted)
         elif not summary.is_repo:
             draw_segment("○ Non-Git", t.text_muted)
         else:
@@ -347,7 +354,8 @@ class PortfolioPanel(QFrame):
     """Left sidebar listing projects grouped by user-defined categories."""
 
     project_selected = Signal(str)  # project key
-    refresh_requested = Signal()
+    refresh_requested = Signal()  # full Playnite-style library sync
+    sync_project_requested = Signal(str)  # single project on-demand status sync
     init_project_requested = Signal()
     clone_project_requested = Signal()
     add_root_requested = Signal()
@@ -372,6 +380,8 @@ class PortfolioPanel(QFrame):
         self._projects: list[ProjectEntry] = []
         self._categories: list[CategoryDef] = []
         self._summaries: dict[str, RepoSummary] = {}
+        self._syncing_keys: set[str] = set()
+        self._root_count = 0
         self._selected_key: str | None = None
         self._collapsed: set[str] = set()
         self._active_filter = "all"
@@ -389,7 +399,9 @@ class PortfolioPanel(QFrame):
         header_row.addStretch(1)
 
         self._refresh_btn = QPushButton("↻")
-        self._refresh_btn.setToolTip("重新掃描工作區 (F5)")
+        self._refresh_btn.setToolTip(
+            "同步整個工作區：重新掃描資料夾並更新全部專案 Git 狀態 (Ctrl+Shift+R)"
+        )
         self._refresh_btn.setFixedWidth(34)
         self._refresh_btn.clicked.connect(self.refresh_requested.emit)
         header_row.addWidget(self._refresh_btn)
@@ -501,6 +513,37 @@ class PortfolioPanel(QFrame):
     def set_collapsed_categories(self, labels: Sequence[str]) -> None:
         self._collapsed = set(labels)
 
+    def preload_summaries(self, summaries: dict[str, RepoSummary]) -> None:
+        """Seed cached Git summaries before rendering so startup needs zero mass re-fetch."""
+        self._summaries.update(summaries)
+
+    def cached_summaries(self) -> dict[str, RepoSummary]:
+        """Return a snapshot of all currently known project summaries."""
+        return dict(self._summaries)
+
+    def set_sync_progress(self, done: int, total: int) -> None:
+        """Display calm footer sync progress while user-initiated full library sync runs."""
+        if total > 0 and done < total:
+            self._footer_label.setText(f"Syncing {done}/{total}…")
+        else:
+            self._footer_label.setText(f"{self._root_count} roots · {len(self._projects)} projects")
+
+    def set_project_syncing(self, project_key: str, syncing: bool) -> None:
+        """Mark a single project row as actively syncing (used only during user-requested sync)."""
+        if syncing:
+            self._syncing_keys.add(project_key)
+        else:
+            self._syncing_keys.discard(project_key)
+        for top_idx in range(self.tree.topLevelItemCount()):
+            group = self.tree.topLevelItem(top_idx)
+            if group is None:
+                continue
+            for child_idx in range(group.childCount()):
+                item = group.child(child_idx)
+                if item is not None and item.data(0, _ROLE_PROJECT_KEY) == project_key:
+                    item.setData(0, _ROLE_SYNCING, syncing)
+        self.tree.viewport().update()
+
     def set_portfolio(
         self,
         projects: Sequence[ProjectEntry],
@@ -512,6 +555,7 @@ class PortfolioPanel(QFrame):
     ) -> None:
         self._projects = list(projects)
         self._categories = list(categories)
+        self._root_count = root_count
         if selected_key is not None:
             self._selected_key = selected_key
         self._footer_label.setText(f"{root_count} roots · {len(self._projects)} projects")
@@ -522,6 +566,7 @@ class PortfolioPanel(QFrame):
 
     def update_project_summary(self, project_key: str, summary: RepoSummary) -> None:
         self._summaries[project_key] = summary
+        self._syncing_keys.discard(project_key)
         self._update_filter_counts()
         if self._active_filter in ("dirty", "sync"):
             self._rebuild_tree(preserve_scroll=True)
@@ -645,6 +690,7 @@ class PortfolioPanel(QFrame):
                 item = group.child(child_idx)
                 if item is not None and item.data(0, _ROLE_PROJECT_KEY) == project_key:
                     item.setData(0, _ROLE_SUMMARY, summary)
+                    item.setData(0, _ROLE_SYNCING, False)
         self.tree.viewport().update()
 
     def _rebuild_tree(self, *, preserve_scroll: bool = True) -> None:
@@ -705,6 +751,8 @@ class PortfolioPanel(QFrame):
             child.setData(0, _ROLE_ENTRY, entry)
             if entry.key in self._summaries:
                 child.setData(0, _ROLE_SUMMARY, self._summaries[entry.key])
+            if entry.key in self._syncing_keys:
+                child.setData(0, _ROLE_SYNCING, True)
             tip = f"{entry.path}\nCategory: {entry.category}"
             if is_pinned_group and len(entries) >= 2:
                 tip += "\n提示：可直接拖曳或右鍵調整置頂順序"
@@ -795,6 +843,7 @@ class PortfolioPanel(QFrame):
         )
 
         menu.addAction("隱藏此專案", lambda: self.hide_requested.emit(key))
+        menu.addAction("↻ 同步此專案狀態", lambda: self.sync_project_requested.emit(key))
         menu.addSeparator()
         menu.addAction("在 VS Code 開啟", lambda: self.quick_open_requested.emit(key, "editor"))
         menu.addAction("開啟預設終端機", lambda: self.quick_open_requested.emit(key, "terminal"))

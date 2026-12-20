@@ -427,3 +427,73 @@ def test_pinning_preserves_scroll_reorders_pinned_and_clicks_do_not_create_recen
     assert warn is None
     assert saved.ui_state.pinned_order == (k17, k16, k15)
     assert saved.ui_state.recent_projects == ()
+
+
+def test_playnite_style_user_controlled_sync_and_status_cache(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "projects"
+    r1 = ws_root / "cat" / "aaa-one"
+    r2 = ws_root / "cat" / "bbb-two"
+    r3 = ws_root / "cat" / "ccc-three"
+    for r in (r1, r2, r3):
+        _create_sample_repo(r, dirty=False)
+
+    inspected: list[str] = []
+
+    class TrackingGitClient(GitClient):
+        def get_repo_summary(self):  # type: ignore[override]
+            inspected.append(self.cwd.name)
+            return super().get_repo_summary()
+
+    cfg_path = tmp_path / "workspace.json"
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
+    )
+    window = DevManagerWindow(
+        config=cfg,
+        config_path=cfg_path,
+        git_factory=TrackingGitClient,
+    )
+    qtbot.addWidget(window)
+    qtbot.waitUntil(
+        lambda: normalize_project_key(r1) in window.portfolio_panel.cached_summaries(),
+        timeout=4000,
+    )
+    qtbot.wait(200)
+
+    # Startup must NOT re-fetch all portfolio projects — only the active selected project
+    assert set(inspected) == {"aaa-one"}
+    assert set(window.portfolio_panel.cached_summaries()) == {normalize_project_key(r1)}
+
+    # F5 / Refresh current project refreshes ONLY active project (still no mass re-fetch)
+    inspected.clear()
+    window.refresh_current_project()
+    qtbot.waitUntil(lambda: "aaa-one" in inspected, timeout=4000)
+    qtbot.wait(300)
+    assert set(inspected) == {"aaa-one"}
+
+    # User explicitly triggers full library sync -> all 3 projects are synced and cached
+    inspected.clear()
+    window.sync_portfolio()
+    qtbot.waitUntil(
+        lambda: len(window.portfolio_panel.cached_summaries()) == 3,
+        timeout=5000,
+    )
+    assert set(inspected) == {"aaa-one", "bbb-two", "ccc-three"}
+    window.close()
+
+    # Re-opening window loads all 3 cached summaries immediately without re-fetching r2/r3
+    inspected.clear()
+    window2 = DevManagerWindow(
+        config=cfg,
+        config_path=cfg_path,
+        git_factory=TrackingGitClient,
+    )
+    qtbot.addWidget(window2)
+    qtbot.waitUntil(lambda: "aaa-one" in inspected, timeout=4000)
+    qtbot.wait(300)
+    assert set(inspected) == {"aaa-one"}
+    assert len(window2.portfolio_panel.cached_summaries()) == 3
+    window2.close()

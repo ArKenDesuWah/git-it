@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -20,7 +21,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
-    QProgressBar,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -83,11 +83,14 @@ from gitit.workspace import (
     apply_config_to_projects,
     detect_stack_tags,
     discover_workspace,
+    get_status_cache_path,
     list_effective_categories,
+    load_status_cache,
     load_workspace_config,
     normalize_project_key,
     record_recent_project,
     reorder_pinned_projects,
+    save_status_cache,
     save_workspace_config,
     set_project_pinned,
 )
@@ -127,6 +130,7 @@ class DevManagerWindow(QMainWindow):
         self.setMinimumSize(1040, 680)
 
         self._config_path = config_path
+        self._status_cache_path = get_status_cache_path(config_path)
         self._git_factory = git_factory
         self._github_client = github_client if github_client is not None else GitHubClient()
         self._config_loader = config_loader
@@ -160,12 +164,15 @@ class DevManagerWindow(QMainWindow):
         self._pending_history_hash: str | None = None
         self._silent_diff_reload = False
         self._busy = False
-        self._in_flight_tasks = 0
+        self._busy_action: str | None = None
+        self._manual_refresh_in_flight = False
         self._retry_action: Callable[[], None] | None = None
         self._was_app_inactive = False
         self._last_refresh_ts = 0.0
 
         self._portfolio_gen = 0
+        self._sync_done_count = 0
+        self._sync_total_count = 0
         self._selection_gen = 0
         self._diff_gen = 0
         self._history_gen = 0
@@ -175,13 +182,14 @@ class DevManagerWindow(QMainWindow):
         self._focus_timer.setInterval(500)
         self._focus_timer.timeout.connect(self._on_focus_refresh_timeout)
 
-        # Show indeterminate bar only if an operation takes >180ms (prevents rapid flicker)
-        self._busy_delay_timer = QTimer(self)
-        self._busy_delay_timer.setSingleShot(True)
-        self._busy_delay_timer.setInterval(180)
-        self._busy_delay_timer.timeout.connect(self._activate_busy_bar)
+        # Calm GitHub Desktop-style refresh hint: only update Refresh button label if >300ms
+        self._refresh_hint_timer = QTimer(self)
+        self._refresh_hint_timer.setSingleShot(True)
+        self._refresh_hint_timer.setInterval(300)
+        self._refresh_hint_timer.timeout.connect(self._show_refreshing_label)
 
         self._build_ui()
+        self.portfolio_panel.preload_summaries(load_status_cache(self._status_cache_path))
         self._bind_shortcuts()
         self.apply_theme(self._tokens)
 
@@ -190,7 +198,10 @@ class DevManagerWindow(QMainWindow):
         elif theme_warn:
             self.show_banner(theme_warn, tone="warning")
 
-        self.refresh_portfolio(select_path=initial_project)
+        self.refresh_portfolio(
+            select_path=initial_project,
+            sync_badges=self._config.appearance.sync_portfolio_on_startup,
+        )
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -237,15 +248,6 @@ class DevManagerWindow(QMainWindow):
 
         outer.addWidget(top_bar)
 
-        # ==================== Subtle Top Progress Bar (Fixed 2px Slot) ====================
-        self._busy_bar = QProgressBar()
-        self._busy_bar.setObjectName("busyBar")
-        self._busy_bar.setRange(0, 1)
-        self._busy_bar.setValue(0)
-        self._busy_bar.setTextVisible(False)
-        self._busy_bar.setProperty("active", "false")
-        outer.addWidget(self._busy_bar)
-
         # ==================== Status Banner (Retry & Expandable Detail) ====================
         self._banner = QFrame()
         self._banner.setObjectName("statusBanner")
@@ -287,7 +289,8 @@ class DevManagerWindow(QMainWindow):
         self.portfolio_panel = PortfolioPanel(self._tokens)
         self.portfolio_panel.set_collapsed_categories(self._config.ui_state.collapsed_categories)
         self.portfolio_panel.project_selected.connect(self._on_portfolio_project_selected)
-        self.portfolio_panel.refresh_requested.connect(self.refresh_all)
+        self.portfolio_panel.refresh_requested.connect(self.sync_portfolio)
+        self.portfolio_panel.sync_project_requested.connect(self._on_sync_single_project)
         self.portfolio_panel.init_project_requested.connect(self.open_init_wizard)
         self.portfolio_panel.clone_project_requested.connect(self.open_clone_dialog)
         self.portfolio_panel.add_root_requested.connect(self._quick_add_root)
@@ -364,7 +367,8 @@ class DevManagerWindow(QMainWindow):
         self._publish_btn.clicked.connect(self._on_publish_clicked)
         self._publish_btn.setVisible(False)
         self._refresh_btn = QPushButton("Refresh F5")
-        self._refresh_btn.clicked.connect(self.refresh_all)
+        self._refresh_btn.setToolTip("重新整理目前選取的專案 (F5 / Ctrl+R)")
+        self._refresh_btn.clicked.connect(self.refresh_current_project)
 
         header_layout.addWidget(self._pull_btn)
         header_layout.addWidget(self._push_btn)
@@ -438,8 +442,9 @@ class DevManagerWindow(QMainWindow):
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self.portfolio_panel.focus_search)
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self.portfolio_panel.focus_search)
-        QShortcut(QKeySequence("F5"), self).activated.connect(self.refresh_all)
-        QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self.refresh_all)
+        QShortcut(QKeySequence("F5"), self).activated.connect(self.refresh_current_project)
+        QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self.refresh_current_project)
+        QShortcut(QKeySequence("Ctrl+Shift+R"), self).activated.connect(self.sync_portfolio)
         QShortcut(QKeySequence("Ctrl+,"), self).activated.connect(self.open_settings)
 
     # ==================== Public Inspection & Action Seams ====================
@@ -505,39 +510,21 @@ class DevManagerWindow(QMainWindow):
         self._persist_config()
         self.apply_theme(next_tokens)
 
-    # ==================== Banner / Progress ====================
+    # ==================== Banner / Calm Contextual Status ====================
 
-    def _begin_task(self) -> None:
-        self._in_flight_tasks += 1
-        self._update_busy_indicator()
+    def _begin_manual_refresh(self) -> None:
+        self._manual_refresh_in_flight = True
+        if not self._refresh_hint_timer.isActive():
+            self._refresh_hint_timer.start()
 
-    def _end_task(self) -> None:
-        self._in_flight_tasks = max(0, self._in_flight_tasks - 1)
-        self._update_busy_indicator()
+    def _end_manual_refresh(self) -> None:
+        self._manual_refresh_in_flight = False
+        self._refresh_hint_timer.stop()
+        self._refresh_btn.setText("Refresh F5")
 
-    def _update_busy_indicator(self) -> None:
-        is_working = self._busy or self._in_flight_tasks > 0
-        if is_working:
-            if (
-                not self._busy_delay_timer.isActive()
-                and self._busy_bar.property("active") != "true"
-            ):
-                self._busy_delay_timer.start()
-        else:
-            self._busy_delay_timer.stop()
-            if self._busy_bar.property("active") != "false":
-                self._busy_bar.setRange(0, 1)
-                self._busy_bar.setValue(0)
-                self._busy_bar.setProperty("active", "false")
-                self._busy_bar.style().unpolish(self._busy_bar)
-                self._busy_bar.style().polish(self._busy_bar)
-
-    def _activate_busy_bar(self) -> None:
-        if self._busy or self._in_flight_tasks > 0:
-            self._busy_bar.setRange(0, 0)
-            self._busy_bar.setProperty("active", "true")
-            self._busy_bar.style().unpolish(self._busy_bar)
-            self._busy_bar.style().polish(self._busy_bar)
+    def _show_refreshing_label(self) -> None:
+        if self._manual_refresh_in_flight:
+            self._refresh_btn.setText("Refreshing…")
 
     def show_banner(
         self,
@@ -578,17 +565,35 @@ class DevManagerWindow(QMainWindow):
         self._detail_viewer.setVisible(False)
         self._banner.setVisible(False)
 
-    # ==================== Portfolio Scanning ====================
+    # ==================== Portfolio Scanning & User-Controlled Sync ====================
+
+    def refresh_current_project(self) -> None:
+        """Refresh only the active project without re-fetching all other portfolio items."""
+        if self._active_project is None:
+            return
+        self._begin_manual_refresh()
+        self.refresh_active_project()
+        if self.tabs.currentIndex() == 2:
+            self.files_view.reload_tree()
+        elif self.tabs.currentIndex() == 3:
+            self.scripts_env_view.refresh_project()
+
+    def sync_portfolio(self) -> None:
+        """User-initiated full library sync: rescan folders and refresh all project badges."""
+        self._begin_manual_refresh()
+        current_path = self._active_project.path if self._active_project else None
+        self.refresh_portfolio(select_path=current_path, preserve_scroll=True, sync_badges=True)
 
     def refresh_all(self) -> None:
-        current_path = self._active_project.path if self._active_project else None
-        self.refresh_portfolio(select_path=current_path, preserve_scroll=True)
+        """Compatibility alias triggering a full library sync."""
+        self.sync_portfolio()
 
     def refresh_portfolio(
         self,
         *,
         select_path: Path | None = None,
         preserve_scroll: bool = False,
+        sync_badges: bool = False,
     ) -> None:
         self._portfolio_gen += 1
         gen = self._portfolio_gen
@@ -643,21 +648,62 @@ class DevManagerWindow(QMainWindow):
             self._active_summary = None
             self._body_stack.setCurrentIndex(0)
             self._update_header_actions()
+            self._end_manual_refresh()
 
-        # Phase 2: Async Git summary badge refresh for each discovered project
+        if sync_badges:
+            self._sync_all_portfolio_badges(gen)
+
+    def _sync_all_portfolio_badges(self, gen: int) -> None:
+        total = len(self._projects)
+        self._sync_done_count = 0
+        self._sync_total_count = total
+        if total == 0:
+            self.portfolio_panel.set_sync_progress(0, 0)
+            return
+        self.portfolio_panel.set_sync_progress(0, total)
         for entry in self._projects:
-            self._load_portfolio_badge(entry, gen)
+            self.portfolio_panel.set_project_syncing(entry.key, True)
+            self._load_portfolio_badge(entry, gen, track_batch=True)
 
-    def _load_portfolio_badge(self, entry: ProjectEntry, gen: int) -> None:
+    def _on_sync_single_project(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        if entry is None:
+            return
+        self.portfolio_panel.set_project_syncing(entry.key, True)
+        self._load_portfolio_badge(entry, self._portfolio_gen, track_batch=False)
+
+    def _load_portfolio_badge(
+        self,
+        entry: ProjectEntry,
+        gen: int,
+        *,
+        track_batch: bool = False,
+    ) -> None:
         def _worker() -> RepoSummary:
             return self._git_factory(entry.path).get_repo_summary()
 
-        def _on_ok(summary: RepoSummary) -> None:
+        def _on_done(summary: RepoSummary | None) -> None:
             if gen != self._portfolio_gen:
                 return
-            self.portfolio_panel.update_project_summary(entry.key, summary)
+            if summary is not None:
+                self.portfolio_panel.update_project_summary(entry.key, summary)
+            else:
+                self.portfolio_panel.set_project_syncing(entry.key, False)
+            if track_batch:
+                self._sync_done_count += 1
+                self.portfolio_panel.set_sync_progress(
+                    self._sync_done_count, self._sync_total_count
+                )
+                if self._sync_done_count >= self._sync_total_count:
+                    self._persist_status_cache()
+            elif summary is not None:
+                self._persist_status_cache()
 
-        self._runner.submit(_worker, on_success=_on_ok)
+        self._runner.submit(
+            _worker,
+            on_success=_on_done,
+            on_error=lambda _exc: _on_done(None),
+        )
 
     # ==================== Project Selection & Snapshot ====================
 
@@ -688,13 +734,15 @@ class DevManagerWindow(QMainWindow):
             self._stack_badge.setVisible(True)
         else:
             self._stack_badge.setVisible(False)
-        self._git_meta_label.setText("讀取 Git 狀態中…")
+        if previous_key != entry.key:
+            self._git_meta_label.setText(f"Category: {entry.category}")
         self._update_header_actions()
         self.refresh_active_project()
 
     def refresh_active_project(self, *, silent: bool = False) -> None:
         entry = self._active_project
         if entry is None:
+            self._end_manual_refresh()
             return
         self._selection_gen += 1
         gen = self._selection_gen
@@ -718,17 +766,15 @@ class DevManagerWindow(QMainWindow):
             return ProjectSnapshot(entry.key, summary, changes, commits)
 
         def _on_ok(snapshot: ProjectSnapshot) -> None:
-            if not silent:
-                self._end_task()
             if gen != self._selection_gen:
                 return
+            self._end_manual_refresh()
             self._apply_project_snapshot(snapshot, silent=silent)
 
         def _on_err(exc: Exception) -> None:
-            if not silent:
-                self._end_task()
             if gen != self._selection_gen:
                 return
+            self._end_manual_refresh()
             self.show_banner(
                 f"讀取專案狀態失敗：{exc}",
                 tone="error",
@@ -736,8 +782,6 @@ class DevManagerWindow(QMainWindow):
                 retry=self.refresh_active_project,
             )
 
-        if not silent:
-            self._begin_task()
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
     def _apply_project_snapshot(
@@ -818,23 +862,32 @@ class DevManagerWindow(QMainWindow):
         has_remote = bool(is_repo and s is not None and s.has_remote)
 
         self._pull_btn.setVisible(is_repo and has_remote)
+        self._pull_btn.setText(
+            "Pulling…" if self._busy and self._busy_action == "pull" else "↓ Safe Pull"
+        )
         self._pull_btn.setEnabled(bool(has_remote and s and s.branch and not self._busy))
 
         self._push_btn.setVisible(is_repo and has_remote)
-        if s is not None and s.ahead > 0:
+        if self._busy and self._busy_action == "push":
+            self._push_btn.setText("Pushing…")
+        elif s is not None and s.ahead > 0:
             self._push_btn.setText(f"↑ Push ({s.ahead})")
         else:
             self._push_btn.setText("↑ Push")
         self._push_btn.setEnabled(bool(has_remote and s and s.has_commits and not self._busy))
 
         self._publish_btn.setVisible(is_repo and not has_remote)
+        self._publish_btn.setText(
+            "Publishing…" if self._busy and self._busy_action == "publish" else "☁ Publish"
+        )
         self._publish_btn.setEnabled(bool(is_repo and not has_remote and not self._busy))
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_busy(self, busy: bool, *, action: str | None = None) -> None:
         self._busy = busy
-        self.changes_view.set_busy(busy)
+        self._busy_action = action if busy else None
+        commit_label = "Committing…" if busy and action == "commit" else None
+        self.changes_view.set_busy(busy, busy_label=commit_label)
         self._update_header_actions()
-        self._update_busy_indicator()
 
     # ==================== Diff & History Handlers ====================
 
@@ -885,13 +938,11 @@ class DevManagerWindow(QMainWindow):
             )
 
         def _on_ok(entries: list[CommitEntry]) -> None:
-            self._end_task()
             if gen != self._history_gen:
                 return
             self.history_view.set_commits(entries)
 
         def _on_err(exc: Exception) -> None:
-            self._end_task()
             if gen != self._history_gen:
                 return
             self.show_banner(
@@ -901,7 +952,6 @@ class DevManagerWindow(QMainWindow):
                 retry=lambda: self._on_history_filter_changed(flt),
             )
 
-        self._begin_task()
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
     def _on_tab_changed(self, index: int) -> None:
@@ -931,13 +981,11 @@ class DevManagerWindow(QMainWindow):
             return self._git_factory(entry.path).get_commit_detail(commit_hash)
 
         def _on_ok(detail: CommitDetail) -> None:
-            self._end_task()
             if gen != self._history_gen:
                 return
             self.history_view.show_commit_detail(detail)
 
         def _on_err(exc: Exception) -> None:
-            self._end_task()
             if gen != self._history_gen:
                 return
             self.show_banner(
@@ -947,7 +995,6 @@ class DevManagerWindow(QMainWindow):
                 retry=lambda: self._load_commit_detail(commit_hash),
             )
 
-        self._begin_task()
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
     def _on_load_commit_diff(self, commit_hash: str) -> None:
@@ -961,13 +1008,11 @@ class DevManagerWindow(QMainWindow):
             return self._git_factory(entry.path).get_commit_diff(commit_hash)
 
         def _on_ok(diff_text: str) -> None:
-            self._end_task()
             if gen != self._history_gen:
                 return
             self.history_view.show_commit_diff(diff_text)
 
         def _on_err(exc: Exception) -> None:
-            self._end_task()
             if gen != self._history_gen:
                 return
             self.show_banner(
@@ -977,7 +1022,6 @@ class DevManagerWindow(QMainWindow):
                 retry=lambda: self._on_load_commit_diff(commit_hash),
             )
 
-        self._begin_task()
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
     # ==================== Git Mutations (Commit / Push / Pull / Publish) ====================
@@ -987,7 +1031,7 @@ class DevManagerWindow(QMainWindow):
         if entry is None or self._busy:
             return
         snapshot_files = list(self._active_changes)
-        self._set_busy(True)
+        self._set_busy(True, action="commit")
 
         def _worker() -> str:
             git = self._git_factory(entry.path)
@@ -1014,7 +1058,7 @@ class DevManagerWindow(QMainWindow):
         entry = self._active_project
         if entry is None or self._busy:
             return
-        self._set_busy(True)
+        self._set_busy(True, action="ignore")
 
         def _worker() -> tuple[Path, bool]:
             return self._git_factory(entry.path).append_to_gitignore(pattern)
@@ -1042,7 +1086,7 @@ class DevManagerWindow(QMainWindow):
         self._run_safe_pull(entry.path, summary.branch)
 
     def _run_safe_pull(self, repo_path: Path, branch: str) -> None:
-        self._set_busy(True)
+        self._set_busy(True, action="pull")
 
         def _worker() -> PullResult:
             return self._git_factory(repo_path).pull(branch)
@@ -1073,7 +1117,7 @@ class DevManagerWindow(QMainWindow):
             return
         set_upstream = summary.upstream is None
         branch = summary.branch or None
-        self._set_busy(True)
+        self._set_busy(True, action="push")
 
         def _worker() -> PushResult:
             return self._git_factory(entry.path).push(branch=branch, set_upstream=set_upstream)
@@ -1144,7 +1188,7 @@ class DevManagerWindow(QMainWindow):
             return
         opts: PublishOptions = dlg.result_options()
         token = cfg_snap.token
-        self._set_busy(True)
+        self._set_busy(True, action="publish")
 
         def _worker() -> str:
             res = self._github_client.create_repo(
@@ -1352,7 +1396,8 @@ class DevManagerWindow(QMainWindow):
             new_roots = (*self._config.roots, dlg.result_root())
             self._config = replace(self._config, roots=new_roots)
             self._persist_config()
-            self.refresh_all()
+            current_path = self._active_project.path if self._active_project else None
+            self.refresh_portfolio(select_path=current_path, preserve_scroll=True)
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(self._config, parent=self)
@@ -1367,7 +1412,8 @@ class DevManagerWindow(QMainWindow):
         self.apply_theme(tokens)
         if warn:
             self.show_banner(warn, tone="warning")
-        self.refresh_all()
+        current_path = self._active_project.path if self._active_project else None
+        self.refresh_portfolio(select_path=current_path, preserve_scroll=True)
 
     # ==================== External Orchestrator IPC ====================
 
@@ -1438,6 +1484,10 @@ class DevManagerWindow(QMainWindow):
         except OSError as exc:
             self.show_banner(f"儲存設定檔失敗：{exc}", tone="error")
 
+    def _persist_status_cache(self) -> None:
+        with contextlib.suppress(OSError):
+            save_status_cache(self.portfolio_panel.cached_summaries(), self._status_cache_path)
+
     def changeEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt override)
         super().changeEvent(event)
         if event.type() != QEvent.Type.ActivationChange:
@@ -1465,9 +1515,10 @@ class DevManagerWindow(QMainWindow):
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802 (Qt override)
         self._focus_timer.stop()
-        self._busy_delay_timer.stop()
+        self._refresh_hint_timer.stop()
         self.files_view.shutdown()
         self.scripts_env_view.shutdown()
         self._persist_config()
+        self._persist_status_cache()
         self._runner.wait_for_done(2000)
         super().closeEvent(event)

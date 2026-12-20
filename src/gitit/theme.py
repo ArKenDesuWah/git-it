@@ -352,19 +352,6 @@ QLabel#commitSubject {{
     font-weight: 700;
 }}
 
-QProgressBar#busyBar {{
-    background-color: transparent;
-    border: none;
-    max-height: 2px;
-    min-height: 2px;
-}}
-QProgressBar#busyBar::chunk {{
-    background-color: {t.accent_primary};
-}}
-QProgressBar#busyBar[active="false"]::chunk {{
-    background-color: transparent;
-}}
-
 QPlainTextEdit#errorDetailViewer {{
     font-family: {t.font_mono};
     font-size: 11px;

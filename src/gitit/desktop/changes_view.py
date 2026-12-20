@@ -160,6 +160,7 @@ class ChangesView(QWidget):
         super().__init__(parent)
         self._files: list[ChangedFile] = []
         self._busy = False
+        self._busy_label: str | None = None
         self._updating_list = False
         self._is_first_commit = False
 
@@ -329,8 +330,9 @@ class ChangesView(QWidget):
         self._highlighter.update_theme(tokens)
         self.file_list.viewport().update()
 
-    def set_busy(self, busy: bool) -> None:
+    def set_busy(self, busy: bool, *, busy_label: str | None = None) -> None:
         self._busy = busy
+        self._busy_label = busy_label if busy else None
         self._refresh_composer_state()
 
     def set_changes(
@@ -599,7 +601,10 @@ class ChangesView(QWidget):
             preview_desc = desc_raw.strip() or "<description>"
             self.preview_label.setText(f"{type_prefix}({preview_scope}): {preview_desc}")
 
-        self.commit_btn.setText(f"Commit ({checked_count} files)   Ctrl+↵")
+        if self._busy and self._busy_label:
+            self.commit_btn.setText(self._busy_label)
+        else:
+            self.commit_btn.setText(f"Commit ({checked_count} files)   Ctrl+↵")
         self.commit_btn.setEnabled(can_commit)
 
     def _emit_commit(self) -> None:
