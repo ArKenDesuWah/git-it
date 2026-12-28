@@ -349,6 +349,36 @@ class GitClient:
             stderr=result.stderr.strip(),
         )
 
+    def get_head_hash(self) -> str | None:
+        """Return the current HEAD commit hash, or None on unborn/invalid repos."""
+        result = self._run(["git", "rev-parse", "HEAD"], check=False)
+        if result.returncode != 0:
+            return None
+        commit = result.stdout.strip()
+        return commit or None
+
+    def pull_ff_only(self, branch: str | None = None) -> PullResult:
+        """Perform a safe fast-forward-only `git pull --ff-only` without rebasing or merging."""
+        cmd = ["git", "pull", "--ff-only"]
+        if branch and branch.strip():
+            cmd.extend(["origin", branch.strip()])
+        result = self._run(cmd, check=False)
+        return PullResult(
+            ok=result.returncode == 0,
+            stdout=result.stdout.strip(),
+            stderr=result.stderr.strip(),
+        )
+
+    def get_changed_files_between(self, old_ref: str, new_ref: str) -> tuple[str, ...]:
+        """Return relative file paths changed between two Git refs."""
+        result = self._run(
+            ["git", "diff", "--name-only", f"{old_ref}..{new_ref}"],
+            check=False,
+        )
+        if result.returncode != 0:
+            return ()
+        return tuple(line.strip() for line in result.stdout.splitlines() if line.strip())
+
     def add_remote_and_publish(self, clone_url: str, default_branch: str = "main") -> None:
         """Bind `origin` and push the initial branch; requires at least one local commit."""
         if not self.has_commits():

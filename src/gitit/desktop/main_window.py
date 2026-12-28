@@ -83,6 +83,12 @@ from gitit.platform.launcher import (
     reveal_in_explorer,
     run_command_in_terminal,
 )
+from gitit.platform.self_update import (
+    SelfUpdateResult,
+    detect_self_repo_dir,
+    pull_self_update,
+    spawn_self_restart_helper,
+)
 from gitit.project_icons import resolve_project_icon
 from gitit.routines_ops import (
     AliveStatus,
@@ -235,6 +241,8 @@ class DevManagerWindow(QMainWindow):
         start_in_tray: bool = False,
         force_tray: bool = False,
         confirm_close_running: Callable[[Sequence[RunningInlineSession]], bool] | None = None,
+        self_repo_dir: Path | None = None,
+        self_restart_spawner: Callable[..., tuple[bool, str | None]] = spawn_self_restart_helper,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -259,7 +267,11 @@ class DevManagerWindow(QMainWindow):
         self._pids_path = get_running_pids_path(config_path)
         self._start_in_tray = start_in_tray
         self._quit_requested = False
+        self._skip_close_running_confirm = False
         self._confirm_close_running = confirm_close_running
+        self._self_repo_dir = self_repo_dir if self_repo_dir is not None else detect_self_repo_dir()
+        self._self_restart_spawner = self_restart_spawner
+        self._self_update_busy = False
         self._alive_statuses: dict[str, AliveStatus] = {}
         self._git_factory = git_factory
         self._github_client = github_client if github_client is not None else GitHubClient()
@@ -394,6 +406,28 @@ class DevManagerWindow(QMainWindow):
         top_layout.addWidget(self._crumb_label)
         top_layout.addWidget(self.running_alert_btn)
         top_layout.addStretch(1)
+
+        self.self_update_btn = QToolButton()
+        self.self_update_btn.setText("↻ 更新 gitit")
+        self.self_update_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.self_update_btn.setToolTip(
+            "一鍵安全拉取 gitit 最新版本（git pull --ff-only），若相依套件變更會自動 uv sync 並重啟"
+        )
+        self.self_update_btn.clicked.connect(
+            lambda: self.trigger_self_update(force_sync_restart=False)
+        )
+        self_update_menu = QMenu(self.self_update_btn)
+        self_update_menu.addAction(
+            "↻ 拉取最新更新並自動重啟",
+            lambda: self.trigger_self_update(force_sync_restart=False),
+        )
+        self_update_menu.addAction(
+            "⚙ 強制同步套件 (uv sync) 並重啟 gitit",
+            lambda: self.trigger_self_update(force_sync_restart=True),
+        )
+        self.self_update_btn.setMenu(self_update_menu)
+        self.self_update_btn.setVisible(self._self_repo_dir is not None)
+        top_layout.addWidget(self.self_update_btn)
 
         self._uv_tools_btn = QPushButton("uv Tools")
         self._uv_tools_btn.setProperty("variant", "accentSoft")
@@ -862,6 +896,83 @@ class DevManagerWindow(QMainWindow):
     def alive_statuses(self) -> dict[str, AliveStatus]:
         """Return last-checked Dual-Track Alive status map keyed by project key."""
         return dict(self._alive_statuses)
+
+    def trigger_self_update(self, *, force_sync_restart: bool = False) -> bool:
+        """Pull updates for `gitit` itself and optionally auto-sync & restart cleanly."""
+        if self._self_repo_dir is None or self._self_update_busy:
+            return False
+        repo_dir = self._self_repo_dir
+
+        if force_sync_restart:
+            running = self.scripts_env_view.running_inline_sessions()
+            if running:
+                confirmer = self._confirm_close_running or self._prompt_close_running_inline
+                if not confirmer(running):
+                    return False
+            return self._launch_self_restart(
+                needs_sync=True,
+                message="正在背景執行 uv sync 並重啟 gitit…",
+            )
+
+        self._self_update_busy = True
+        self.self_update_btn.setEnabled(False)
+        self.self_update_btn.setText("更新中…")
+
+        def _worker() -> SelfUpdateResult:
+            return pull_self_update(repo_dir, git_factory=self._git_factory)
+
+        def _restore_btn() -> None:
+            self._self_update_busy = False
+            self.self_update_btn.setEnabled(True)
+            self.self_update_btn.setText("↻ 更新 gitit")
+
+        def _on_ok(result: SelfUpdateResult) -> None:
+            _restore_btn()
+            if not result.ok:
+                self.show_banner(result.message, tone="error", detail=result.detail or None)
+                return
+            if not result.updated:
+                self.show_banner(result.message, tone="success")
+                return
+            running = self.scripts_env_view.running_inline_sessions()
+            if running:
+                confirmer = self._confirm_close_running or self._prompt_close_running_inline
+                if not confirmer(running):
+                    self.show_banner(
+                        "已拉取 gitit 更新；稍後手動重開 gitit 即可套用。",
+                        tone="info",
+                    )
+                    return
+            self._launch_self_restart(needs_sync=result.needs_sync, message=result.message)
+
+        def _on_err(exc: Exception) -> None:
+            _restore_btn()
+            self.show_banner(f"更新 gitit 失敗：{exc}", tone="error")
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+        return True
+
+    def _launch_self_restart(self, *, needs_sync: bool, message: str | None = None) -> bool:
+        if self._self_repo_dir is None:
+            return False
+        restore_project = (
+            self._active_project.path
+            if (not self.is_library_visible and self._active_project is not None)
+            else None
+        )
+        ok, err = self._self_restart_spawner(
+            self._self_repo_dir,
+            active_project=restore_project,
+            needs_sync=needs_sync,
+        )
+        if not ok:
+            self.show_banner(err or "無法啟動自動重啟腳本。", tone="error")
+            return False
+        if message:
+            self.show_banner(message, tone="info")
+        self._skip_close_running_confirm = True
+        self.request_quit()
+        return True
 
     def request_quit(self) -> None:
         """Explicitly exit the application even when system tray residency is enabled."""
@@ -3102,12 +3213,13 @@ class DevManagerWindow(QMainWindow):
                 )
             self._tray.show_message("gitit Application Dock", msg)
             return
-        if running_sessions:
+        if running_sessions and not self._skip_close_running_confirm:
             confirmer = self._confirm_close_running or self._prompt_close_running_inline
             if not confirmer(running_sessions):
                 self._quit_requested = False
                 event.ignore()
                 return
+        self._skip_close_running_confirm = False
         release_windows_taskbar_icon(self._taskbar_binding)
         self._taskbar_binding = None
         self._focus_timer.stop()
