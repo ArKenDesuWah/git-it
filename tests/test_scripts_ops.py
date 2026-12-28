@@ -8,6 +8,7 @@ from pathlib import Path
 from gitit.scripts_ops import (
     append_extra_args,
     discover_project_scripts,
+    inspect_node_project,
     parse_command_args,
     resolve_project_executable,
 )
@@ -178,3 +179,39 @@ def test_discover_executables_and_resolve_relative_exe(tmp_path: Path) -> None:
     assert resolve_project_executable(tmp_path, "missing-tool", which=lambda _n: None) == (
         "missing-tool"
     )
+
+
+def test_inspect_node_project_detects_runner_lockfile_and_node_modules(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "plain"
+    empty_dir.mkdir()
+    assert inspect_node_project(empty_dir).is_node_project is False
+
+    npm_dir = tmp_path / "npm-proj"
+    npm_dir.mkdir()
+    (npm_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "npm-proj",
+                "dependencies": {"react": "^19.0.0"},
+                "devDependencies": {"typescript": "^5.8.0", "vite": "^6.0.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (npm_dir / "package-lock.json").write_text("{}", encoding="utf-8")
+    info_npm = inspect_node_project(npm_dir)
+    assert info_npm.is_node_project is True
+    assert info_npm.runner == "npm"
+    assert info_npm.has_lockfile is True
+    assert info_npm.has_node_modules is False
+    assert info_npm.dependencies == ("react",)
+    assert info_npm.dev_dependencies == ("typescript", "vite")
+
+    pnpm_dir = tmp_path / "pnpm-proj"
+    (pnpm_dir / "node_modules").mkdir(parents=True)
+    (pnpm_dir / "package.json").write_text(json.dumps({"name": "pnpm-proj"}), encoding="utf-8")
+    (pnpm_dir / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+    info_pnpm = inspect_node_project(pnpm_dir)
+    assert info_pnpm.runner == "pnpm"
+    assert info_pnpm.has_lockfile is True
+    assert info_pnpm.has_node_modules is True

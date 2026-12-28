@@ -322,3 +322,26 @@ def test_console_completion_footer_interactive_prompt_history_and_stdin(
     assert view._prompt_badge.property("state") == "error"
     assert "✕ 已結束 (Exit 2" in view.console_viewer.toPlainText()
     view.shutdown()
+
+
+def test_smart_console_decoder_handles_utf8_and_cp950_cmd_errors() -> None:
+    from gitit.desktop.scripts_env_view import _SmartConsoleDecoder
+
+    dec = _SmartConsoleDecoder(fallback_encoding="cp950")
+    utf8_raw = "➜ ok\n".encode()
+    # Split mid-UTF-8 character across chunks
+    out_utf8 = dec.decode(utf8_raw[:2]) + dec.decode(utf8_raw[2:]) + dec.decode(b"", final=True)
+    assert out_utf8 == "➜ ok\n"
+
+    # Traditional Chinese Windows cmd.exe CP950 error line decodes cleanly without replacement chars
+    cp950_err = "'tsc' 不是內部或外部命令、可執行的程式或批次檔。\r\n"
+    out_cp950 = dec.decode(cp950_err.encode("cp950"), final=True)
+    assert "\ufffd" not in out_cp950
+    assert out_cp950 == cp950_err
+
+    # Mixed UTF-8 line + CP950 line in the same read chunk
+    mixed = "✓ build start\n".encode() + cp950_err.encode("cp950")
+    out_mixed = dec.decode(mixed, final=True)
+    assert "✓ build start\n" in out_mixed
+    assert cp950_err in out_mixed
+    assert "\ufffd" not in out_mixed

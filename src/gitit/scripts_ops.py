@@ -95,6 +95,59 @@ def _detect_node_runner(project_dir: Path) -> str:
     return "npm"
 
 
+@dataclass(frozen=True)
+class NodeProjectInfo:
+    """Inspection summary for a Node / frontend project (`package.json`)."""
+
+    is_node_project: bool
+    runner: str = "npm"
+    has_node_modules: bool = False
+    has_lockfile: bool = False
+    dependencies: tuple[str, ...] = ()
+    dev_dependencies: tuple[str, ...] = ()
+
+
+def inspect_node_project(project_dir: Path) -> NodeProjectInfo:
+    """Inspect `package.json`, lockfile runner, `node_modules`, and declared dependencies."""
+    pkg_path = project_dir / "package.json"
+    if not pkg_path.is_file():
+        return NodeProjectInfo(is_node_project=False)
+
+    runner = _detect_node_runner(project_dir)
+    lockfile_name = (
+        "pnpm-lock.yaml"
+        if runner == "pnpm"
+        else "yarn.lock"
+        if runner == "yarn"
+        else "package-lock.json"
+    )
+    has_lockfile = (project_dir / lockfile_name).is_file()
+    has_node_modules = (project_dir / "node_modules").is_dir()
+
+    deps: tuple[str, ...] = ()
+    dev_deps: tuple[str, ...] = ()
+    try:
+        data = json.loads(pkg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        data = None
+    if isinstance(data, dict):
+        raw_deps = data.get("dependencies")
+        if isinstance(raw_deps, dict):
+            deps = tuple(sorted(str(k) for k in raw_deps))
+        raw_dev = data.get("devDependencies")
+        if isinstance(raw_dev, dict):
+            dev_deps = tuple(sorted(str(k) for k in raw_dev))
+
+    return NodeProjectInfo(
+        is_node_project=True,
+        runner=runner,
+        has_node_modules=has_node_modules,
+        has_lockfile=has_lockfile,
+        dependencies=deps,
+        dev_dependencies=dev_deps,
+    )
+
+
 def _parse_custom_command(raw: Any, *, prefix_uv: bool = True) -> tuple[str, ...] | None:
     tokens: list[str]
     if isinstance(raw, list):

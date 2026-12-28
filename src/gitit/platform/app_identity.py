@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import locale
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -321,3 +322,19 @@ def set_bundled_ffmpeg_log_level(level: int = FFMPEG_AV_LOG_FATAL) -> bool:
         return True
     except (ImportError, OSError, AttributeError):
         return False
+
+
+def get_console_fallback_encoding() -> str:
+    """Return the OS console OEM codepage (e.g. `cp950` on zh-TW Windows) for fallback decoding."""
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            oem_cp = int(kernel32.GetOEMCP())
+            if oem_cp and oem_cp != 65001:
+                return f"cp{oem_cp}"
+            acp = int(kernel32.GetACP())
+            if acp and acp != 65001:
+                return f"cp{acp}"
+        except (AttributeError, OSError, ValueError):
+            pass
+    return locale.getpreferredencoding(False) or "utf-8"

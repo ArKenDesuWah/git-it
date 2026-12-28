@@ -773,3 +773,38 @@ def test_rename_project_and_script_display_names_persist_without_touching_disk(
     win2.set_project_display_name(proj_dir, None)
     assert win2._project_title.text() == "sample-ep0"
     win2.close()
+
+
+def test_scripts_env_view_node_environment_panel_status_and_install_buttons(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    proj = tmp_path / "web-demo"
+    proj.mkdir()
+    (proj / "package.json").write_text(
+        '{"name":"web-demo","scripts":{"build":"tsc"},'
+        '"dependencies":{"react":"^19.0.0"},'
+        '"devDependencies":{"typescript":"^5.8.0"}}',
+        encoding="utf-8",
+    )
+    (proj / "package-lock.json").write_text("{}", encoding="utf-8")
+
+    view = ScriptsEnvView()
+    qtbot.addWidget(view)
+    view.set_project(proj)
+
+    assert view._node_card.isVisibleTo(view) is True or not view._node_card.isHidden()
+    assert not view._env_panel_host.isHidden()
+    assert view._uv_card.isHidden()
+    assert view._node_modules_badge.text() == "無 node_modules"
+    assert view._node_modules_badge.objectName() == "badgeDirty"
+    assert view._node_install_btn.text() == "↻ npm install"
+    assert not view._node_ci_btn.isHidden()
+    assert view._node_ci_btn.text() == "↻ npm ci"
+    assert view.node_deps_list.count() == 2
+
+    (proj / "node_modules").mkdir()
+    view.refresh_project()
+    assert view._node_modules_badge.text() == "node_modules OK"
+    assert view._node_modules_badge.objectName() == "badgeClean"
+    view.shutdown()

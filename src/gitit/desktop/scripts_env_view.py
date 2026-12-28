@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import codecs
 import shutil
 import sys
 import time
@@ -58,10 +57,13 @@ from gitit.desktop.ansi_console import (
     append_ansi_spans,
 )
 from gitit.desktop.workers import TaskRunner
+from gitit.platform.app_identity import get_console_fallback_encoding
 from gitit.scripts_ops import (
+    NodeProjectInfo,
     ProjectScript,
     append_extra_args,
     discover_project_scripts,
+    inspect_node_project,
     parse_command_args,
     resolve_project_executable,
 )
@@ -73,8 +75,55 @@ _SCRIPT_MIME_TYPE = "application/x-gitit-script-id"
 _IDLE_CMD_TEXT = "待命 — 點擊上方 ▶ Run 即可即時檢視輸出"
 
 
-def _make_utf8_decoder() -> codecs.IncrementalDecoder:
-    return codecs.getincrementaldecoder("utf-8")(errors="replace")
+class _SmartConsoleDecoder:
+    """Streaming console decoder: strict UTF-8 first, falling back to OS OEM codepage (CP950)."""
+
+    def __init__(self, fallback_encoding: str | None = None) -> None:
+        self._fallback = fallback_encoding or get_console_fallback_encoding()
+        self._pending = b""
+
+    def decode(self, chunk: bytes, *, final: bool = False) -> str:
+        data = self._pending + chunk
+        self._pending = b""
+        if not data:
+            return ""
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if (
+                not final
+                and exc.end == len(data)
+                and len(data) - exc.start < 4
+                and exc.reason in ("unexpected end of data", "truncated data")
+            ):
+                self._pending = data[exc.start :]
+                return data[: exc.start].decode("utf-8")
+
+        parts: list[str] = []
+        lines = data.splitlines(keepends=True)
+        for idx, line in enumerate(lines):
+            is_last_partial = (
+                not final and idx == len(lines) - 1 and not line.endswith((b"\n", b"\r"))
+            )
+            try:
+                parts.append(line.decode("utf-8"))
+                continue
+            except UnicodeDecodeError as exc:
+                if (
+                    is_last_partial
+                    and exc.end == len(line)
+                    and len(line) - exc.start < 4
+                    and exc.reason in ("unexpected end of data", "truncated data")
+                ):
+                    self._pending = line[exc.start :]
+                    parts.append(line[: exc.start].decode("utf-8"))
+                    continue
+            parts.append(line.decode(self._fallback, errors="replace"))
+        return "".join(parts)
+
+
+def _make_utf8_decoder() -> _SmartConsoleDecoder:
+    return _SmartConsoleDecoder()
 
 
 @dataclass(frozen=True)
@@ -95,7 +144,7 @@ class _ProjectConsoleSession:
     viewer: QPlainTextEdit
     project_name: str = ""
     ansi_parser: AnsiStreamParser = field(default_factory=AnsiStreamParser)
-    utf8_decoder: codecs.IncrementalDecoder = field(default_factory=_make_utf8_decoder)
+    utf8_decoder: _SmartConsoleDecoder = field(default_factory=_make_utf8_decoder)
     process: QProcess | None = None
     process_start_ts: float = 0.0
     cmd_label_text: str = _IDLE_CMD_TEXT
@@ -467,6 +516,7 @@ class ScriptsEnvView(QWidget):
         self._bound_launch_is_explicit = False
         self._scripts: list[ProjectScript] = []
         self._uv_info = UvProjectInfo(is_uv_project=False)
+        self._node_info = NodeProjectInfo(is_node_project=False)
         self._uv_factory = uv_factory
         self._runner = TaskRunner(self, max_threads=2)
         self._uv_busy = False
@@ -617,7 +667,51 @@ class ScriptsEnvView(QWidget):
         )
         uv_layout.addWidget(self.deps_list, 1)
 
-        top_split.addWidget(self._uv_card)
+        self._env_panel_host = QWidget()
+        env_col = QVBoxLayout(self._env_panel_host)
+        env_col.setContentsMargins(0, 0, 0, 0)
+        env_col.setSpacing(8)
+        env_col.addWidget(self._uv_card)
+
+        # Node / Frontend Environment Card (visible when package.json exists)
+        self._node_card = QFrame()
+        self._node_card.setObjectName("card")
+        node_layout = QVBoxLayout(self._node_card)
+        node_layout.setContentsMargins(12, 10, 12, 10)
+        node_layout.setSpacing(8)
+
+        node_header = QHBoxLayout()
+        self._node_title = QLabel("NODE ENVIRONMENT (npm)")
+        self._node_title.setObjectName("sectionTitle")
+        self._node_modules_badge = QLabel("node_modules")
+        self._node_modules_badge.setObjectName("badgeClean")
+        node_header.addWidget(self._node_title)
+        node_header.addStretch(1)
+        node_header.addWidget(self._node_modules_badge)
+        node_layout.addLayout(node_header)
+
+        node_actions = QHBoxLayout()
+        node_actions.setSpacing(6)
+        self._node_install_btn = QPushButton("↻ npm install")
+        self._node_install_btn.clicked.connect(self._on_node_install)
+        self._node_ci_btn = QPushButton("↻ npm ci")
+        self._node_ci_btn.clicked.connect(self._on_node_ci)
+        node_actions.addWidget(self._node_install_btn)
+        node_actions.addWidget(self._node_ci_btn)
+        node_actions.addStretch(1)
+        node_layout.addLayout(node_actions)
+
+        self._node_deps_title = QLabel("DEPENDENCIES (0)")
+        self._node_deps_title.setObjectName("sectionTitle")
+        node_layout.addWidget(self._node_deps_title)
+
+        self.node_deps_list = QListWidget()
+        node_layout.addWidget(self.node_deps_list, 1)
+
+        self._node_card.setVisible(False)
+        env_col.addWidget(self._node_card)
+
+        top_split.addWidget(self._env_panel_host)
         top_split.setSizes([660, 420])
 
         # ==================== Bottom Pane: Live Output Console ====================
@@ -975,10 +1069,13 @@ class ScriptsEnvView(QWidget):
         if self._project_dir is None or not self._project_dir.is_dir():
             self._scripts = []
             self._uv_info = UvProjectInfo(is_uv_project=False)
+            self._node_info = NodeProjectInfo(is_node_project=False)
             self._add_script_btn.setEnabled(False)
             self._config_files_btn.setEnabled(False)
             self._render_scripts()
             self._render_uv_panel()
+            self._render_node_panel()
+            self._sync_env_panel_visibility()
             self.scripts_refreshed.emit()
             return
 
@@ -993,8 +1090,11 @@ class ScriptsEnvView(QWidget):
             config_path=self._config_path,
         )
         self._uv_info = inspect_uv_project(self._project_dir)
+        self._node_info = inspect_node_project(self._project_dir)
         self._render_scripts()
         self._render_uv_panel()
+        self._render_node_panel()
+        self._sync_env_panel_visibility()
         self.scripts_refreshed.emit()
 
     def _apply_script_order_in_memory(self, ordered_ids: list[str]) -> None:
@@ -1454,6 +1554,57 @@ class ScriptsEnvView(QWidget):
         self._deps_title.setText(f"DEPENDENCIES ({total})")
         self._set_uv_controls_enabled(not self._uv_busy)
 
+    def _sync_env_panel_visibility(self) -> None:
+        self._env_panel_host.setVisible(
+            self._uv_info.is_uv_project or self._node_info.is_node_project
+        )
+
+    def _render_node_panel(self) -> None:
+        info = self._node_info
+        self._node_card.setVisible(info.is_node_project)
+        if not info.is_node_project:
+            return
+        self._node_title.setText(f"NODE ENVIRONMENT ({info.runner})")
+        if info.has_node_modules:
+            self._node_modules_badge.setText("node_modules OK")
+            self._node_modules_badge.setObjectName("badgeClean")
+            self._node_install_btn.setProperty("variant", "")
+        else:
+            self._node_modules_badge.setText("無 node_modules")
+            self._node_modules_badge.setObjectName("badgeDirty")
+            self._node_install_btn.setProperty("variant", "primary")
+        for w in (self._node_modules_badge, self._node_install_btn):
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+        self._node_install_btn.setText(f"↻ {info.runner} install")
+        self._node_ci_btn.setVisible(info.has_lockfile)
+        if info.runner == "npm":
+            self._node_ci_btn.setText("↻ npm ci")
+        else:
+            self._node_ci_btn.setText(f"↻ {info.runner} install --frozen-lockfile")
+
+        self.node_deps_list.clear()
+        for dep in info.dependencies:
+            self.node_deps_list.addItem(f"{dep}   [runtime]")
+        for dep in info.dev_dependencies:
+            self.node_deps_list.addItem(f"{dep}   [dev]")
+        total = len(info.dependencies) + len(info.dev_dependencies)
+        self._node_deps_title.setText(f"DEPENDENCIES ({total})")
+
+    def _on_node_install(self) -> None:
+        if self._node_info.is_node_project:
+            self.run_command_inline([self._node_info.runner, "install"])
+
+    def _on_node_ci(self) -> None:
+        if not self._node_info.is_node_project:
+            return
+        runner = self._node_info.runner
+        if runner == "npm":
+            self.run_command_inline(["npm", "ci"])
+        else:
+            self.run_command_inline([runner, "install", "--frozen-lockfile"])
+
     def _set_uv_controls_enabled(self, enabled: bool) -> None:
         self._sync_btn.setEnabled(enabled)
         self._venv_btn.setEnabled(enabled)
@@ -1671,6 +1822,9 @@ class ScriptsEnvView(QWidget):
         session.process = None
         proc.deleteLater()
         if session is self._active_session():
+            if self._project_dir is not None and self._node_info.is_node_project:
+                self._node_info = inspect_node_project(self._project_dir)
+                self._render_node_panel()
             self._sync_console_header()
         self.inline_process_state_changed.emit(session.project_key, False, 0)
 
