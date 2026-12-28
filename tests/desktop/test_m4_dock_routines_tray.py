@@ -268,6 +268,12 @@ def test_routine_script_steps_live_output_sequential_and_drift_alerts(
     )
     assert row_one._empty_steps_hint.isHidden() is True
     assert row_one._steps_host.isHidden() is False
+
+    # Verify step buttons use icon variant (never clipped 28px)
+    step_buttons = row_one._steps_host.findChildren(type(row_one.row_up_btn))
+    assert step_buttons
+    assert all(btn.property("variant") == "icon" for btn in step_buttons)
+
     assert dlg.set_project_open(
         k_two,
         True,
@@ -371,3 +377,69 @@ def test_routine_script_steps_live_output_sequential_and_drift_alerts(
     finally:
         window.scripts_env_view.stop_all_processes()
         window.request_quit()
+
+
+def test_routine_editor_orders_open_projects_and_persists_sequence(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    from gitit.routines_ops import resolve_routine_items
+    from gitit.workspace import discover_workspace
+
+    ws = tmp_path / "ws"
+    p_alpha = ws / "cat" / "alpha-app"
+    p_beta = ws / "cat" / "beta-app"
+    p_gamma = ws / "cat" / "gamma-app"
+    for p in (p_alpha, p_beta, p_gamma):
+        p.mkdir(parents=True)
+        (p / "pyproject.toml").write_text(f'[project]\nname = "{p.name}"\n', encoding="utf-8")
+
+    k_alpha, k_beta, k_gamma = (normalize_project_key(p) for p in (p_alpha, p_beta, p_gamma))
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws), mode=RootScanMode.CATEGORIZED),)
+    )
+    scan = discover_workspace(cfg)
+
+    dlg = RoutineEditorDialog(cfg, scan.projects)
+    qtbot.addWidget(dlg)
+    dlg.create_routine("Ordered Launch")
+    assert dlg.set_project_open(k_alpha, True, launch_mode="live_output")
+    assert dlg.set_project_open(k_beta, True, launch_mode="live_output")
+
+    assert dlg._open_row_map[k_alpha].order_badge.text() == "#1"
+    assert dlg._open_row_map[k_beta].order_badge.text() == "#2"
+    assert dlg._open_row_map[k_gamma].order_badge.isHidden() is True
+    assert dlg._open_row_map[k_alpha].row_up_btn.isEnabled() is False
+    assert dlg._open_row_map[k_alpha].row_down_btn.isEnabled() is True
+    assert dlg._open_row_map[k_beta].row_up_btn.isEnabled() is True
+    assert dlg._open_row_map[k_beta].row_down_btn.isEnabled() is False
+
+    # Move beta above alpha via ↑ button helper
+    assert dlg.move_open_project(k_beta, -1) is True
+    assert dlg._open_row_map[k_beta].order_badge.text() == "#1"
+    assert dlg._open_row_map[k_alpha].order_badge.text() == "#2"
+
+    # Drag-drop alpha back to top (insert_index=0)
+    assert dlg.reorder_open_project_drop(k_alpha, 0) is True
+    assert dlg._open_row_map[k_alpha].order_badge.text() == "#1"
+    assert dlg._open_row_map[k_beta].order_badge.text() == "#2"
+
+    # Move beta back to #1 and save
+    assert dlg.move_open_project(k_beta, -1) is True
+    routines = dlg.result_routines()
+    assert [it.project_key for it in routines[0].items] == [k_beta, k_alpha]
+    assert [it.project_key for it in resolve_routine_items(routines[0], cfg)] == [
+        k_beta,
+        k_alpha,
+    ]
+
+    # Re-opening editor restores exact saved #1/#2 order
+    saved_cfg = WorkspaceConfig(roots=cfg.roots, routines=routines)
+    dlg2 = RoutineEditorDialog(saved_cfg, scan.projects)
+    qtbot.addWidget(dlg2)
+    assert dlg2._open_row_map[k_beta].order_badge.text() == "#1"
+    assert dlg2._open_row_map[k_alpha].order_badge.text() == "#2"
+    assert dlg2._open_rows[0].entry.key == k_beta
+    assert dlg2._open_rows[1].entry.key == k_alpha
+    dlg2.close()
+    dlg.close()

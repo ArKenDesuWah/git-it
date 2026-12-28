@@ -4,8 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDrag,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+)
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -131,10 +143,91 @@ class _SyncProjectRow(QFrame):
             row.addWidget(badge)
 
 
+_ROUTINE_ROW_MIME = "application/x-gitit-routine-project"
+
+
+class _OpenRowsDropContainer(QWidget):
+    """Drop target container supporting smooth drag-and-drop reordering of Routine rows."""
+
+    row_dropped = Signal(str, int)  # project_key, insert_index among enabled rows
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self._drop_line_y: int | None = None
+        self._drop_index: int | None = None
+
+    def _compute_drop_target(self, pos_y: float) -> tuple[int, int] | None:
+        enabled_rows: list[_OpenProjectRow] = []
+        layout = self.layout()
+        if layout is None:
+            return None
+        for idx in range(layout.count()):
+            item = layout.itemAt(idx)
+            w = item.widget() if item is not None else None
+            if isinstance(w, _OpenProjectRow) and w.isVisible() and w.open_check.isChecked():
+                enabled_rows.append(w)
+        if not enabled_rows:
+            return None
+        for idx, row in enumerate(enabled_rows):
+            mid = row.geometry().center().y()
+            if pos_y < mid:
+                return idx, row.geometry().top() - 3
+        last = enabled_rows[-1]
+        return len(enabled_rows), last.geometry().bottom() + 3
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(_ROUTINE_ROW_MIME):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(_ROUTINE_ROW_MIME):
+            target = self._compute_drop_target(event.position().y())
+            if target is not None:
+                self._drop_index, self._drop_line_y = target
+                self.update()
+                event.acceptProposedAction()
+                return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # noqa: N802
+        self._drop_line_y = None
+        self._drop_index = None
+        self.update()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(_ROUTINE_ROW_MIME):
+            raw = bytes(event.mimeData().data(_ROUTINE_ROW_MIME)).decode("utf-8", errors="ignore")
+            target = self._compute_drop_target(event.position().y())
+            drop_idx = target[0] if target is not None else self._drop_index
+            self._drop_line_y = None
+            self._drop_index = None
+            self.update()
+            if raw and drop_idx is not None:
+                self.row_dropped.emit(raw, drop_idx)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if self._drop_line_y is not None:
+            painter = QPainter(self)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#d89a56"))
+            painter.drawRoundedRect(6, self._drop_line_y, max(20, self.width() - 12), 3, 1, 1)
+            painter.end()
+
+
 class _OpenProjectRow(QFrame):
-    """Launch configuration row for Tab 1: Open project apps/scripts with Check Alive."""
+    """Launch configuration row for Tab 1: ordered Routine project with scripts & mode."""
 
     changed = Signal()
+    toggled_checked = Signal(str, bool)  # project_key, checked
+    move_requested = Signal(str, int)  # project_key, delta (-1 | +1)
 
     def __init__(
         self,
@@ -145,6 +238,7 @@ class _OpenProjectRow(QFrame):
     ) -> None:
         super().__init__(parent)
         self.entry = entry
+        self._drag_start_pos: QPoint | None = None
         self.setObjectName("scriptRow")
 
         outer = QVBoxLayout(self)
@@ -153,6 +247,17 @@ class _OpenProjectRow(QFrame):
 
         top = QHBoxLayout()
         top.setSpacing(8)
+
+        self._grip_label = QLabel("⋮⋮")
+        self._grip_label.setObjectName("mutedText")
+        self._grip_label.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._grip_label.setToolTip("按住拖曳即可調整執行順序（或點右側 ↑／↓）")
+        top.addWidget(self._grip_label)
+
+        self.order_badge = QLabel("#1")
+        self.order_badge.setObjectName("badgeLaunch")
+        top.addWidget(self.order_badge)
+
         self.open_check = QCheckBox(f"{entry.name}")
         nf = self.open_check.font()
         nf.setBold(True)
@@ -180,6 +285,17 @@ class _OpenProjectRow(QFrame):
             self.mode_combo.setCurrentIndex(m_idx)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         top.addWidget(self.mode_combo)
+
+        self.row_up_btn = QPushButton("↑")
+        self.row_up_btn.setProperty("variant", "icon")
+        self.row_up_btn.setToolTip("上移執行順序")
+        self.row_up_btn.clicked.connect(lambda: self.move_requested.emit(self.entry.key, -1))
+        self.row_down_btn = QPushButton("↓")
+        self.row_down_btn.setProperty("variant", "icon")
+        self.row_down_btn.setToolTip("下移執行順序")
+        self.row_down_btn.clicked.connect(lambda: self.move_requested.emit(self.entry.key, 1))
+        top.addWidget(self.row_up_btn)
+        top.addWidget(self.row_down_btn)
         outer.addLayout(top)
 
         self._scripts: list[ProjectScript] = discover_project_scripts(
@@ -385,20 +501,62 @@ class _OpenProjectRow(QFrame):
                 h.addWidget(sync_btn)
 
             up_btn = QPushButton("↑")
-            up_btn.setFixedWidth(28)
+            up_btn.setProperty("variant", "icon")
+            up_btn.setToolTip("上移此步驟")
             up_btn.setEnabled(idx > 0)
             up_btn.clicked.connect(lambda _c=False, i=idx: self._move_step(i, -1))
             dn_btn = QPushButton("↓")
-            dn_btn.setFixedWidth(28)
+            dn_btn.setProperty("variant", "icon")
+            dn_btn.setToolTip("下移此步驟")
             dn_btn.setEnabled(idx < len(self._steps) - 1)
             dn_btn.clicked.connect(lambda _c=False, i=idx: self._move_step(i, 1))
             rm_btn = QPushButton("✕")
-            rm_btn.setFixedWidth(28)
+            rm_btn.setProperty("variant", "icon")
+            rm_btn.setToolTip("移除此步驟")
             rm_btn.clicked.connect(lambda _c=False, i=idx: self._remove_step(i))
             h.addWidget(up_btn)
             h.addWidget(dn_btn)
             h.addWidget(rm_btn)
             self._steps_layout.addWidget(chip)
+
+    def set_order_position(self, index: int | None, total_enabled: int) -> None:
+        is_ordered = index is not None
+        self._grip_label.setVisible(is_ordered)
+        self.order_badge.setVisible(is_ordered)
+        self.row_up_btn.setVisible(is_ordered)
+        self.row_down_btn.setVisible(is_ordered)
+        if index is not None:
+            self.order_badge.setText(f"#{index + 1}")
+            self.row_up_btn.setEnabled(index > 0)
+            self.row_down_btn.setEnabled(index < total_enabled - 1)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.open_check.isChecked():
+            child = self.childAt(event.position().toPoint())
+            if not isinstance(child, (QAbstractButton, QComboBox, QLineEdit)):
+                self._drag_start_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if (
+            self._drag_start_pos is not None
+            and self.open_check.isChecked()
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._drag_start_pos).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self._drag_start_pos = None
+            drag = QDrag(self)
+            mime = QMimeData()
+            mime.setData(_ROUTINE_ROW_MIME, self.entry.key.encode("utf-8"))
+            drag.setMimeData(mime)
+            drag.exec(Qt.DropAction.MoveAction)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self._drag_start_pos = None
+        super().mouseReleaseEvent(event)
 
     def _on_mode_changed(self, _idx: int) -> None:
         self._sync_detail_visibility()
@@ -417,8 +575,9 @@ class _OpenProjectRow(QFrame):
         )
         self._alive_row.setVisible(self.selected_launch_mode == "dock")
 
-    def _on_toggled(self, _checked: bool) -> None:
+    def _on_toggled(self, checked: bool) -> None:
         self._sync_enabled()
+        self.toggled_checked.emit(self.entry.key, checked)
         self.changed.emit()
 
     def _sync_enabled(self) -> None:
@@ -426,6 +585,8 @@ class _OpenProjectRow(QFrame):
         self.mode_combo.setEnabled(on)
         self._detail_wrap.setVisible(on)
         self._sync_detail_visibility()
+        if not on:
+            self.set_order_position(None, 0)
 
 
 class _IncludeRoutineRow(QFrame):
@@ -577,14 +738,19 @@ class RoutineEditorDialog(QDialog):
         sync_scroll.setWidget(self._sync_host)
         self.editor_tabs.addTab(sync_scroll, "① Sync && Pull (0)")
 
-        # Tab 1: ② Open 開啟
+        # Tab 1: ② Open 開啟 (ordered reorderable execution list)
         open_scroll = QScrollArea()
         open_scroll.setWidgetResizable(True)
         open_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._open_host = QWidget()
+        self._open_host = _OpenRowsDropContainer()
+        self._open_host.row_dropped.connect(self.reorder_open_project_drop)
         self._open_layout = QVBoxLayout(self._open_host)
         self._open_layout.setContentsMargins(2, 6, 8, 6)
         self._open_layout.setSpacing(6)
+        self._unchecked_divider = QLabel("其他可加入的專案")
+        self._unchecked_divider.setObjectName("sectionTitle")
+        self._unchecked_divider.setContentsMargins(4, 10, 4, 2)
+        self._unchecked_divider.setVisible(False)
         open_scroll.setWidget(self._open_host)
         self.editor_tabs.addTab(open_scroll, "② Open 開啟 (0)")
 
@@ -694,6 +860,78 @@ class RoutineEditorDialog(QDialog):
             row.alive_edit.setText(alive_match)
         return True
 
+    def move_open_project(self, project_key: str, delta: int) -> bool:
+        """Move an enabled project row up (`-1`) or down (`+1`) in execution order."""
+        key = normalize_project_key(project_key)
+        enabled = [r for r in self._open_rows if r.open_check.isChecked()]
+        unchecked = [r for r in self._open_rows if not r.open_check.isChecked()]
+        idx = next((i for i, r in enumerate(enabled) if r.entry.key == key), -1)
+        target = idx + delta
+        if idx < 0 or not (0 <= target < len(enabled)):
+            return False
+        enabled[idx], enabled[target] = enabled[target], enabled[idx]
+        self._open_rows = [*enabled, *unchecked]
+        self._rebuild_open_layout()
+        self._flush_current_rows()
+        return True
+
+    def reorder_open_project_drop(self, project_key: str, insert_index: int) -> bool:
+        """Apply a drag-and-drop reorder among enabled project rows."""
+        key = normalize_project_key(project_key)
+        enabled = [r for r in self._open_rows if r.open_check.isChecked()]
+        unchecked = [r for r in self._open_rows if not r.open_check.isChecked()]
+        from_idx = next((i for i, r in enumerate(enabled) if r.entry.key == key), -1)
+        if from_idx < 0 or len(enabled) < 2:
+            return False
+        clamped = max(0, min(insert_index, len(enabled)))
+        if clamped == from_idx or clamped == from_idx + 1:
+            return False
+        moving = enabled.pop(from_idx)
+        target_idx = clamped - 1 if clamped > from_idx else clamped
+        enabled.insert(target_idx, moving)
+        self._open_rows = [*enabled, *unchecked]
+        self._rebuild_open_layout()
+        self._flush_current_rows()
+        return True
+
+    def _on_open_row_toggled(self, project_key: str, checked: bool) -> None:
+        key = normalize_project_key(project_key)
+        enabled = [r for r in self._open_rows if r.open_check.isChecked() and r.entry.key != key]
+        unchecked = [
+            r for r in self._open_rows if (not r.open_check.isChecked()) and r.entry.key != key
+        ]
+        target = self._open_row_map.get(key)
+        if target is not None:
+            if checked:
+                enabled.append(target)
+            else:
+                unchecked.append(target)
+                unchecked.sort(key=lambda r: r.entry.name.casefold())
+        self._open_rows = [*enabled, *unchecked]
+        self._rebuild_open_layout()
+
+    def _rebuild_open_layout(self) -> None:
+        while self._open_layout.count():
+            item = self._open_layout.takeAt(0)
+            if item is None:
+                continue
+            w = item.widget()
+            if w is None and item.layout() is not None:
+                item.layout().deleteLater()
+        enabled = [r for r in self._open_rows if r.open_check.isChecked()]
+        unchecked = [r for r in self._open_rows if not r.open_check.isChecked()]
+        total_enabled = len(enabled)
+        for idx, row in enumerate(enabled):
+            row.set_order_position(idx, total_enabled)
+            self._open_layout.addWidget(row)
+        self._unchecked_divider.setVisible(bool(enabled and unchecked))
+        self._open_layout.addWidget(self._unchecked_divider)
+        for row in unchecked:
+            row.set_order_position(None, total_enabled)
+            self._open_layout.addWidget(row)
+        self._open_layout.addStretch(1)
+        self._apply_project_filter(self.filter_input.text())
+
     def set_included_routines(self, routine_ids: Sequence[str]) -> None:
         """Check sub-routines inside Tab 2 (`組合其他 Routine`) matching `routine_ids`."""
         wanted = set(routine_ids)
@@ -742,28 +980,38 @@ class RoutineEditorDialog(QDialog):
             return
         cur = self._routines[self._current_index]
         sync_keys = {r.entry.key for r in self._sync_rows if r.sync_check.isChecked()}
-        open_rows_checked = {r.entry.key: r for r in self._open_rows if r.open_check.isChecked()}
+        enabled_open_rows = [r for r in self._open_rows if r.open_check.isChecked()]
+        open_keys_seen: set[str] = set()
 
         merged_items: list[RoutineItemDef] = []
+        # Enabled Open rows come FIRST in exact user-defined execution order (#1, #2, ...)
+        for open_row in enabled_open_rows:
+            key = open_row.entry.key
+            open_keys_seen.add(key)
+            cmd = parse_command_args(open_row.cmd_combo.currentText())
+            mode = open_row.selected_launch_mode
+            steps = open_row.selected_steps
+            merged_items.append(
+                RoutineItemDef(
+                    project_key=key,
+                    sync_git=(key in sync_keys),
+                    launch_enabled=True,
+                    launch_command=cmd if not steps else (),
+                    launch_in_terminal=(mode == "terminal"),
+                    alive_match=open_row.alive_edit.text().strip(),
+                    launch_mode=mode,
+                    launch_scripts=steps,
+                )
+            )
+        # Follow with any Sync-only items in project order
         for entry in self._projects:
-            do_sync = entry.key in sync_keys
-            open_row = open_rows_checked.get(entry.key)
-            do_open = open_row is not None
-            if not do_sync and not do_open:
+            if entry.key in open_keys_seen or entry.key not in sync_keys:
                 continue
-            cmd = parse_command_args(open_row.cmd_combo.currentText()) if open_row else ()
-            mode = open_row.selected_launch_mode if open_row else ""
-            steps = open_row.selected_steps if open_row else ()
             merged_items.append(
                 RoutineItemDef(
                     project_key=entry.key,
-                    sync_git=do_sync,
-                    launch_enabled=do_open,
-                    launch_command=cmd if (do_open and not steps) else (),
-                    launch_in_terminal=(mode == "terminal") if do_open else False,
-                    alive_match=open_row.alive_edit.text().strip() if open_row else "",
-                    launch_mode=mode if do_open else "",
-                    launch_scripts=steps if do_open else (),
+                    sync_git=True,
+                    launch_enabled=False,
                 )
             )
 
@@ -785,6 +1033,9 @@ class RoutineEditorDialog(QDialog):
         self._flush_current_rows()
         self._current_index = row
 
+        # Detach reusable divider before clearing row widgets
+        self._open_layout.removeWidget(self._unchecked_divider)
+        self._unchecked_divider.setVisible(False)
         _clear_layout_widgets(self._sync_layout)
         _clear_layout_widgets(self._open_layout)
         _clear_layout_widgets(self._include_layout)
@@ -810,6 +1061,9 @@ class RoutineEditorDialog(QDialog):
         self._cli_edit.setText(f"gitit routine run {routine.id}")
 
         existing_map = {normalize_project_key(item.project_key): item for item in routine.items}
+        existing_order = {
+            normalize_project_key(item.project_key): idx for idx, item in enumerate(routine.items)
+        }
 
         # Tab 0: Sync & Pull (checked projects float to top)
         sync_ordered = sorted(
@@ -828,11 +1082,14 @@ class RoutineEditorDialog(QDialog):
             self._sync_layout.addWidget(s_row)
         self._sync_layout.addStretch(1)
 
-        # Tab 1: Open 開啟 (checked projects float to top)
+        # Tab 1: Open 開啟 (preserve exact saved execution order for enabled projects)
         open_ordered = sorted(
             self._projects,
             key=lambda e: (
                 0 if ((it := existing_map.get(e.key)) and it.launch_enabled) else 1,
+                existing_order.get(e.key, 999999)
+                if ((it := existing_map.get(e.key)) and it.launch_enabled)
+                else 0,
                 e.name.casefold(),
             ),
         )
@@ -840,10 +1097,11 @@ class RoutineEditorDialog(QDialog):
             it = existing_map.get(entry.key)
             o_row = _OpenProjectRow(entry, self._config, it)
             o_row.changed.connect(self._update_tab_counts)
+            o_row.toggled_checked.connect(self._on_open_row_toggled)
+            o_row.move_requested.connect(self.move_open_project)
             self._open_rows.append(o_row)
             self._open_row_map[entry.key] = o_row
-            self._open_layout.addWidget(o_row)
-        self._open_layout.addStretch(1)
+        self._rebuild_open_layout()
 
         # Tab 2: Compose other Routines (cycle-safe)
         hint = QLabel("勾選其他 Routine，即可把「純 Sync」與「純 Open」組合成一鍵執行的複合流程。")
