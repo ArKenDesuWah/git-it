@@ -6,11 +6,17 @@ from pathlib import Path
 
 from gitit.file_browser import (
     PreviewKind,
+    copy_or_move_entries,
+    create_project_file,
+    create_project_folder,
+    delete_project_entries,
     find_files,
     format_file_size,
     is_markdown_path,
     list_directory,
     read_file_preview,
+    rename_project_entry,
+    unique_destination_path,
     write_project_file,
 )
 
@@ -112,3 +118,64 @@ def test_is_markdown_path_and_write_project_file(tmp_path: Path) -> None:
         write_project_file(proj, "../escape.md", "nope")
     with pytest.raises(ValueError, match="資料夾"):
         write_project_file(proj, "sub", "nope")
+
+
+def test_explorer_file_operations_and_safety_guards(tmp_path: Path) -> None:
+    import pytest
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+    (proj / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+
+    external = tmp_path / "external.txt"
+    external.write_text("from explorer\n", encoding="utf-8")
+
+    # Create file & folder
+    created_dir = create_project_folder(proj, "", "assets")
+    assert created_dir.is_dir()
+    created_file = create_project_file(proj, "assets", "note.txt", "hello\n")
+    assert created_file.read_text(encoding="utf-8") == "hello\n"
+
+    # Duplicate collision naming
+    copy1 = copy_or_move_entries(proj, [created_file], "assets", move=False)
+    copy2 = copy_or_move_entries(proj, [created_file], "assets", move=False)
+    assert copy1[0].name == "note - Copy.txt"
+    assert copy2[0].name == "note - Copy (2).txt"
+    assert unique_destination_path(proj / "assets", "note.txt").name == "note - Copy (3).txt"
+
+    # Copy external file from outside project root (simulating OS Explorer Ctrl+C -> Ctrl+V)
+    pasted_ext = copy_or_move_entries(proj, [external], "", move=False)
+    assert pasted_ext[0] == proj / "external.txt"
+    assert pasted_ext[0].read_text(encoding="utf-8") == "from explorer\n"
+    assert external.is_file()
+
+    # Cut/move into subfolder; same-folder cut is a no-op
+    dest = create_project_folder(proj, "", "docs")
+    moved = copy_or_move_entries(proj, [pasted_ext[0]], "docs", move=True)
+    assert moved[0] == dest / "external.txt"
+    assert not (proj / "external.txt").exists()
+    assert copy_or_move_entries(proj, [moved[0]], "docs", move=True) == []
+
+    # Rename file and reject collision
+    renamed = rename_project_entry(proj, "docs/external.txt", "guide.txt")
+    assert renamed == dest / "guide.txt"
+    with pytest.raises(ValueError, match="已存在"):
+        rename_project_entry(proj, "assets/note - Copy.txt", "note.txt")
+
+    # Reject folder copy into itself, external cut, .git edits, traversal, invalid names
+    with pytest.raises(ValueError, match="自身子目錄"):
+        copy_or_move_entries(proj, [proj / "assets"], "assets", move=False)
+    with pytest.raises(ValueError, match="超出專案目錄"):
+        copy_or_move_entries(proj, [external], "", move=True)
+    with pytest.raises(ValueError, match=r"\.git"):
+        delete_project_entries(proj, [".git/config"])
+    with pytest.raises(ValueError, match="不合法字元"):
+        create_project_file(proj, "", "bad:name.txt")
+    with pytest.raises(ValueError, match="路徑分隔"):
+        create_project_folder(proj, "", "a/b")
+
+    # Delete folder + nested file deduplication
+    deleted = delete_project_entries(proj, ["assets", "assets/note.txt"])
+    assert len(deleted) == 1
+    assert not (proj / "assets").exists()

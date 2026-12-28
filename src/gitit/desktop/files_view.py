@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSize, Qt, Signal
+from PySide6.QtCore import (
+    QBuffer,
+    QByteArray,
+    QIODevice,
+    QMimeData,
+    QPoint,
+    QSize,
+    Qt,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QFont,
     QGuiApplication,
@@ -21,9 +32,11 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -58,11 +71,16 @@ from gitit.file_browser import (
     FileNode,
     FilePreview,
     PreviewKind,
+    copy_or_move_entries,
+    create_project_file,
+    create_project_folder,
+    delete_project_entries,
     find_files,
     format_file_size,
     is_markdown_path,
     list_directory,
     read_file_preview,
+    rename_project_entry,
     write_project_file,
 )
 from gitit.theme import TWILIGHT_FORGE, ThemeTokens
@@ -70,6 +88,10 @@ from gitit.workspace import DEFAULT_TEXT_ZOOM, TEXT_ZOOM_STEP, clamp_text_zoom
 
 _ROLE_NODE = int(Qt.ItemDataRole.UserRole) + 1
 _ROLE_PLACEHOLDER = int(Qt.ItemDataRole.UserRole) + 2
+_MIME_GITIT_OP = "application/x-gitit-file-op"
+_MIME_WIN_DROP_EFFECT = "Preferred DropEffect"
+_WIN_DROP_EFFECT_MOVE = b"\x02\x00\x00\x00"
+_WIN_DROP_EFFECT_COPY = b"\x05\x00\x00\x00"
 _FENCED_TABLE_QUIRK_RE = re.compile(r"\n\|```\n\s*\|")
 
 
@@ -288,12 +310,63 @@ class _ZoomableMarkdownEdit(QTextEdit):
         super().paintEvent(event)
 
 
+class _ExplorerTreeWidget(QTreeWidget):
+    """Multi-select project tree supporting Windows Explorer keyboard shortcuts."""
+
+    copy_shortcut = Signal()
+    cut_shortcut = Signal()
+    paste_shortcut = Signal()
+    rename_shortcut = Signal()
+    delete_shortcut = Signal()
+    new_folder_shortcut = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        mods = event.modifiers()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        key = event.key()
+
+        if ctrl and not alt and not shift:
+            if key == Qt.Key.Key_C:
+                self.copy_shortcut.emit()
+                event.accept()
+                return
+            if key == Qt.Key.Key_X:
+                self.cut_shortcut.emit()
+                event.accept()
+                return
+            if key == Qt.Key.Key_V:
+                self.paste_shortcut.emit()
+                event.accept()
+                return
+        if ctrl and shift and not alt and key == Qt.Key.Key_N:
+            self.new_folder_shortcut.emit()
+            event.accept()
+            return
+        if not ctrl and not alt and not shift:
+            if key == Qt.Key.Key_F2:
+                self.rename_shortcut.emit()
+                event.accept()
+                return
+            if key == Qt.Key.Key_Delete:
+                self.delete_shortcut.emit()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+
 class FilesView(QWidget):
     """Project-wide file explorer with editable Markdown View Mode, Text Mode & zoom."""
 
     open_file_requested = Signal(object)  # Path
     reveal_path_requested = Signal(object)  # Path
     file_saved = Signal(object)  # Path
+    files_changed = Signal()
     zoom_changed = Signal(int)  # percent
     status_message = Signal(str, str)  # message, tone
 
@@ -302,11 +375,18 @@ class FilesView(QWidget):
         tokens: ThemeTokens = TWILIGHT_FORGE,
         *,
         zoom_percent: int = DEFAULT_TEXT_ZOOM,
+        confirm_delete: Callable[[Sequence[FileNode]], bool] | None = None,
+        clipboard_mime_getter: Callable[[], QMimeData | None] | None = None,
+        clipboard_mime_setter: Callable[[QMimeData | None], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._tokens = tokens
         self._zoom_percent = clamp_text_zoom(zoom_percent)
+        self._confirm_delete = confirm_delete
+        self._clipboard_mime_getter = clipboard_mime_getter
+        self._clipboard_mime_setter = clipboard_mime_setter
+        self._fallback_file_op: tuple[list[Path], bool] | None = None
         self._project_root: Path | None = None
         self._current_preview: FilePreview | None = None
         self._saved_text = ""
@@ -356,11 +436,34 @@ class FilesView(QWidget):
         self.show_hidden_check.toggled.connect(lambda _c: self.reload_tree())
         left_layout.addWidget(self.show_hidden_check)
 
-        self.tree = QTreeWidget()
+        ops_row = QHBoxLayout()
+        ops_row.setSpacing(4)
+        self.new_file_btn = QPushButton("+ 檔案")
+        self.new_file_btn.setToolTip("在目前選取資料夾新增檔案")
+        self.new_file_btn.clicked.connect(lambda: self.create_new_file())
+        self.new_folder_btn = QPushButton("+ 資料夾")
+        self.new_folder_btn.setToolTip("在目前選取資料夾新增子資料夾 (Ctrl+Shift+N)")
+        self.new_folder_btn.clicked.connect(lambda: self.create_new_folder())
+        self.paste_btn = QPushButton("📋 貼上")
+        self.paste_btn.setToolTip("貼上剪貼簿內的檔案或資料夾 (Ctrl+V)")
+        self.paste_btn.clicked.connect(lambda: self.paste_into_target())
+        ops_row.addWidget(self.new_file_btn)
+        ops_row.addWidget(self.new_folder_btn)
+        ops_row.addWidget(self.paste_btn)
+        ops_row.addStretch(1)
+        left_layout.addLayout(ops_row)
+
+        self.tree = _ExplorerTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(16)
         self.tree.itemExpanded.connect(self._on_item_expanded)
         self.tree.currentItemChanged.connect(self._on_current_item_changed)
+        self.tree.copy_shortcut.connect(self.copy_selected)
+        self.tree.cut_shortcut.connect(self.cut_selected)
+        self.tree.paste_shortcut.connect(self.paste_into_target)
+        self.tree.rename_shortcut.connect(self.rename_selected)
+        self.tree.delete_shortcut.connect(self.delete_selected)
+        self.tree.new_folder_shortcut.connect(self.create_new_folder)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._open_context_menu)
         left_layout.addWidget(self.tree, 1)
@@ -791,21 +894,86 @@ class FilesView(QWidget):
         self._clear_preview()
         self.reload_tree()
 
-    def reload_tree(self) -> None:
+    def _collect_expanded_rel_paths(self) -> set[str]:
+        expanded: set[str] = set()
+
+        def _walk(item: QTreeWidgetItem) -> None:
+            node = item.data(0, _ROLE_NODE)
+            if isinstance(node, FileNode) and node.is_dir and item.isExpanded():
+                expanded.add(node.rel_path)
+                for idx in range(item.childCount()):
+                    _walk(item.child(idx))
+
+        for idx in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(idx)
+            if top is not None:
+                _walk(top)
+        return expanded
+
+    def _expand_and_select_rel_path(
+        self,
+        expanded_paths: set[str],
+        select_rel_path: str | None,
+    ) -> None:
+        if select_rel_path:
+            parts = PurePosixPath(select_rel_path).parts
+            for depth in range(1, len(parts)):
+                expanded_paths.add(PurePosixPath(*parts[:depth]).as_posix())
+
+        found_item: QTreeWidgetItem | None = None
+
+        def _apply(item: QTreeWidgetItem) -> None:
+            nonlocal found_item
+            node = item.data(0, _ROLE_NODE)
+            if not isinstance(node, FileNode):
+                return
+            if select_rel_path and node.rel_path == select_rel_path:
+                found_item = item
+            if node.is_dir and node.rel_path in expanded_paths:
+                self._ensure_children_loaded(item)
+                item.setExpanded(True)
+                for idx in range(item.childCount()):
+                    child = item.child(idx)
+                    if child is not None:
+                        _apply(child)
+
+        for idx in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(idx)
+            if top is not None:
+                _apply(top)
+
+        if found_item is not None:
+            self.tree.setCurrentItem(found_item)
+            self.tree.scrollToItem(found_item)
+
+    def reload_tree(
+        self,
+        *,
+        preserve_expanded: bool = False,
+        select_rel_path: str | None = None,
+    ) -> None:
         """Rebuild the tree (or filtered flat list when a search query is active)."""
-        self.tree.clear()
-        if self._project_root is None or not self._project_root.is_dir():
-            return
+        expanded = self._collect_expanded_rel_paths() if preserve_expanded else set()
+        self.tree.blockSignals(True)
+        try:
+            self.tree.clear()
+            if self._project_root is None or not self._project_root.is_dir():
+                return
 
-        query = self.search_input.text().strip()
-        show_hidden = self.show_hidden_check.isChecked()
-        if query:
-            self._run_filtered_search(self._project_root, query, show_hidden=show_hidden)
-            return
+            query = self.search_input.text().strip()
+            show_hidden = self.show_hidden_check.isChecked()
+            if query:
+                self._run_filtered_search(self._project_root, query, show_hidden=show_hidden)
+                return
 
-        nodes = list_directory(self._project_root, "", show_hidden=show_hidden)
-        for node in nodes:
-            self.tree.addTopLevelItem(self._make_tree_item(node, show_full_path=False))
+            nodes = list_directory(self._project_root, "", show_hidden=show_hidden)
+            for node in nodes:
+                self.tree.addTopLevelItem(self._make_tree_item(node, show_full_path=False))
+
+            if preserve_expanded or select_rel_path:
+                self._expand_and_select_rel_path(expanded, select_rel_path)
+        finally:
+            self.tree.blockSignals(False)
 
     def _stop_preview_movie(self) -> None:
         self._image_label.setMovie(None)
@@ -839,7 +1007,7 @@ class FilesView(QWidget):
             item.addChild(placeholder)
         return item
 
-    def _on_item_expanded(self, item: QTreeWidgetItem) -> None:
+    def _ensure_children_loaded(self, item: QTreeWidgetItem) -> None:
         if self._project_root is None:
             return
         if item.childCount() != 1 or not item.child(0).data(0, _ROLE_PLACEHOLDER):
@@ -856,6 +1024,9 @@ class FilesView(QWidget):
         )
         for child in children:
             item.addChild(self._make_tree_item(child, show_full_path=False))
+
+    def _on_item_expanded(self, item: QTreeWidgetItem) -> None:
+        self._ensure_children_loaded(item)
 
     def _on_search_changed(self, _text: str) -> None:
         self.reload_tree()
@@ -1117,29 +1288,385 @@ class FilesView(QWidget):
         if self._current_preview is not None:
             self.open_file_requested.emit(self._current_preview.abs_path)
 
+    def _selected_nodes(self) -> list[FileNode]:
+        nodes: list[FileNode] = []
+        seen: set[str] = set()
+        items = self.tree.selectedItems()
+        if not items:
+            curr = self.tree.currentItem()
+            if curr is not None:
+                items = [curr]
+        for item in items:
+            node = item.data(0, _ROLE_NODE)
+            if isinstance(node, FileNode) and node.rel_path not in seen:
+                seen.add(node.rel_path)
+                nodes.append(node)
+        return nodes
+
+    def _target_rel_dir_for_node(self, node: FileNode | None) -> str:
+        if node is None:
+            return ""
+        if node.is_dir:
+            return node.rel_path
+        parent = PurePosixPath(node.rel_path).parent
+        return "" if str(parent) == "." else parent.as_posix()
+
+    def _current_target_rel_dir(self) -> str:
+        curr = self.tree.currentItem()
+        node = curr.data(0, _ROLE_NODE) if curr is not None else None
+        return self._target_rel_dir_for_node(node if isinstance(node, FileNode) else None)
+
+    def _rel_from_abs(self, path: Path) -> str | None:
+        if self._project_root is None:
+            return None
+        try:
+            return path.resolve().relative_to(self._project_root.resolve()).as_posix()
+        except (OSError, ValueError):
+            return None
+
+    def _put_files_on_clipboard(self, paths: Sequence[Path], *, cut: bool) -> None:
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+        mime.setData(_MIME_GITIT_OP, b"cut" if cut else b"copy")
+        mime.setData(_MIME_WIN_DROP_EFFECT, _WIN_DROP_EFFECT_MOVE if cut else _WIN_DROP_EFFECT_COPY)
+        self._fallback_file_op = (list(paths), cut)
+        if self._clipboard_mime_setter is not None:
+            self._clipboard_mime_setter(mime)
+        else:
+            QGuiApplication.clipboard().setMimeData(mime)
+
+    def _clear_clipboard_cut(self) -> None:
+        self._fallback_file_op = None
+        if self._clipboard_mime_setter is not None:
+            self._clipboard_mime_setter(None)
+        else:
+            QGuiApplication.clipboard().clear()
+
+    def _read_clipboard_file_op(self) -> tuple[list[Path], bool]:
+        mime = (
+            self._clipboard_mime_getter()
+            if self._clipboard_mime_getter is not None
+            else QGuiApplication.clipboard().mimeData()
+        )
+        paths: list[Path] = []
+        is_cut = False
+        if mime is not None and mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    local = url.toLocalFile()
+                    if local:
+                        paths.append(Path(local))
+            if paths:
+                if mime.hasFormat(_MIME_GITIT_OP):
+                    is_cut = bytes(mime.data(_MIME_GITIT_OP)).strip().lower() == b"cut"
+                elif mime.hasFormat(_MIME_WIN_DROP_EFFECT):
+                    raw_effect = bytes(mime.data(_MIME_WIN_DROP_EFFECT))
+                    if raw_effect and (raw_effect[0] & 0x02) and not (raw_effect[0] & 0x01):
+                        is_cut = True
+                return paths, is_cut
+
+        if self._clipboard_mime_getter is None and self._fallback_file_op is not None:
+            fb_paths, fb_cut = self._fallback_file_op
+            live_paths = [p for p in fb_paths if p.exists() or p.is_symlink()]
+            if live_paths:
+                return live_paths, fb_cut
+        return [], False
+
+    def copy_selected(self) -> list[Path]:
+        """Copy selected files/folders to the native OS clipboard."""
+        if self._project_root is None:
+            return []
+        nodes = self._selected_nodes()
+        if not nodes:
+            return []
+        paths = [(self._project_root / n.rel_path).resolve() for n in nodes]
+        self._put_files_on_clipboard(paths, cut=False)
+        self.status_message.emit(f"已複製 {len(paths)} 個項目至剪貼簿。", "info")
+        return paths
+
+    def cut_selected(self) -> list[Path]:
+        """Cut selected files/folders to the native OS clipboard for moving."""
+        if self._project_root is None:
+            return []
+        nodes = self._selected_nodes()
+        if not nodes:
+            return []
+        paths = [(self._project_root / n.rel_path).resolve() for n in nodes]
+        self._put_files_on_clipboard(paths, cut=True)
+        self.status_message.emit(f"已剪下 {len(paths)} 個項目（按 Ctrl+V 移動）。", "info")
+        return paths
+
+    def paste_into_target(self, target_rel_dir: str | None = None) -> list[Path]:
+        """Paste OS clipboard files/folders into `target_rel_dir` (or current selection dir)."""
+        if self._project_root is None:
+            return []
+        sources, is_cut = self._read_clipboard_file_op()
+        if not sources:
+            self.status_message.emit("剪貼簿中沒有可貼上的檔案或資料夾。", "info")
+            return []
+        dest_dir = self._current_target_rel_dir() if target_rel_dir is None else target_rel_dir
+        try:
+            pasted = copy_or_move_entries(
+                self._project_root,
+                sources,
+                dest_dir,
+                move=is_cut,
+            )
+        except (OSError, ValueError) as exc:
+            self.status_message.emit(f"貼上失敗：{exc}", "error")
+            return []
+
+        if is_cut:
+            self._clear_clipboard_cut()
+        if not pasted:
+            self.status_message.emit("項目已位於目標資料夾中。", "info")
+            return []
+
+        first_rel = self._rel_from_abs(pasted[0])
+        self.reload_tree(preserve_expanded=True, select_rel_path=first_rel)
+        action = "移動" if is_cut else "貼上"
+        self.status_message.emit(f"已{action} {len(pasted)} 個項目。", "success")
+        self.files_changed.emit()
+        return pasted
+
+    def create_new_file(
+        self,
+        parent_rel_dir: str | None = None,
+        *,
+        name: str | None = None,
+    ) -> Path | None:
+        """Create a new file in `parent_rel_dir` (prompting if `name` is omitted)."""
+        if self._project_root is None:
+            return None
+        target_dir = self._current_target_rel_dir() if parent_rel_dir is None else parent_rel_dir
+        if name is None:
+            text, ok = QInputDialog.getText(
+                self,
+                "新增檔案",
+                f"在「{target_dir or '/'}」中建立新檔案名稱：",
+            )
+            if not ok or not text.strip():
+                return None
+            name = text.strip()
+        try:
+            created = create_project_file(self._project_root, target_dir, name)
+        except (OSError, ValueError) as exc:
+            self.status_message.emit(f"新增檔案失敗：{exc}", "error")
+            return None
+
+        rel = self._rel_from_abs(created)
+        self.reload_tree(preserve_expanded=True, select_rel_path=rel)
+        if rel:
+            self.preview_file(rel)
+        self.status_message.emit(f"已建立檔案 {rel or created.name}", "success")
+        self.files_changed.emit()
+        return created
+
+    def create_new_folder(
+        self,
+        parent_rel_dir: str | None = None,
+        *,
+        name: str | None = None,
+    ) -> Path | None:
+        """Create a new subfolder in `parent_rel_dir` (prompting if `name` is omitted)."""
+        if self._project_root is None:
+            return None
+        target_dir = self._current_target_rel_dir() if parent_rel_dir is None else parent_rel_dir
+        if name is None:
+            text, ok = QInputDialog.getText(
+                self,
+                "新增資料夾",
+                f"在「{target_dir or '/'}」中建立新資料夾名稱：",
+            )
+            if not ok or not text.strip():
+                return None
+            name = text.strip()
+        try:
+            created = create_project_folder(self._project_root, target_dir, name)
+        except (OSError, ValueError) as exc:
+            self.status_message.emit(f"新增資料夾失敗：{exc}", "error")
+            return None
+
+        rel = self._rel_from_abs(created)
+        self.reload_tree(preserve_expanded=True, select_rel_path=rel)
+        self.status_message.emit(f"已建立資料夾 {rel or created.name}", "success")
+        self.files_changed.emit()
+        return created
+
+    def rename_selected(self, new_name: str | None = None) -> Path | None:
+        """Rename the single selected file or folder."""
+        if self._project_root is None:
+            return None
+        nodes = self._selected_nodes()
+        if len(nodes) != 1:
+            return None
+        target = nodes[0]
+        if new_name is None:
+            text, ok = QInputDialog.getText(
+                self,
+                "重新命名",
+                f"將「{target.name}」重新命名為：",
+                text=target.name,
+            )
+            if not ok or not text.strip() or text.strip() == target.name:
+                return None
+            new_name = text.strip()
+        try:
+            renamed = rename_project_entry(self._project_root, target.rel_path, new_name)
+        except (OSError, ValueError) as exc:
+            self.status_message.emit(f"重新命名失敗：{exc}", "error")
+            return None
+
+        new_rel = self._rel_from_abs(renamed)
+        self.reload_tree(preserve_expanded=True, select_rel_path=new_rel)
+        if (
+            self._current_preview is not None
+            and self._current_preview.rel_path == target.rel_path
+            and new_rel
+        ):
+            self.preview_file(new_rel)
+        self.status_message.emit(f"已重新命名為 {renamed.name}", "success")
+        self.files_changed.emit()
+        return renamed
+
+    def _prompt_delete_entries(self, nodes: Sequence[FileNode]) -> bool:
+        shown = [n.rel_path for n in nodes[:8]]
+        lines = [f"  • {p}" for p in shown]
+        if len(nodes) > len(shown):
+            lines.append(f"  … 另有 {len(nodes) - len(shown)} 個項目")
+        title = "刪除檔案或資料夾" if len(nodes) == 1 else f"刪除 {len(nodes)} 個項目"
+        body = (
+            "確定要永久刪除以下項目嗎？\n\n"
+            + "\n".join(lines)
+            + "\n\n此操作會直接從磁碟移除檔案／資料夾。"
+        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(title)
+        box.setText(body)
+        delete_btn = box.addButton("永久刪除", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is delete_btn
+
+    def delete_selected(self) -> list[Path]:
+        """Confirm and delete selected files/folders inside the project root."""
+        if self._project_root is None:
+            return []
+        nodes = self._selected_nodes()
+        if not nodes:
+            return []
+        confirmer = self._confirm_delete or self._prompt_delete_entries
+        if not confirmer(nodes):
+            return []
+
+        rel_paths = [n.rel_path for n in nodes]
+        try:
+            deleted = delete_project_entries(self._project_root, rel_paths)
+        except (OSError, ValueError) as exc:
+            self.status_message.emit(f"刪除失敗：{exc}", "error")
+            return []
+
+        if self._current_preview is not None:
+            curr_rel = self._current_preview.rel_path
+            if any(curr_rel == rp or curr_rel.startswith(f"{rp}/") for rp in rel_paths):
+                self._current_preview = None
+                self._clear_preview()
+        self.reload_tree(preserve_expanded=True)
+        self.status_message.emit(f"已刪除 {len(deleted)} 個項目。", "success")
+        self.files_changed.emit()
+        return deleted
+
+    def _duplicate_selected(self) -> list[Path]:
+        if self._project_root is None:
+            return []
+        nodes = self._selected_nodes()
+        if not nodes:
+            return []
+        target_dir = self._target_rel_dir_for_node(nodes[0])
+        sources = [(self._project_root / n.rel_path).resolve() for n in nodes]
+        try:
+            created = copy_or_move_entries(
+                self._project_root,
+                sources,
+                target_dir,
+                move=False,
+            )
+        except (OSError, ValueError) as exc:
+            self.status_message.emit(f"建立副本失敗：{exc}", "error")
+            return []
+        if created:
+            self.reload_tree(
+                preserve_expanded=True,
+                select_rel_path=self._rel_from_abs(created[0]),
+            )
+            self.status_message.emit(f"已建立 {len(created)} 個副本。", "success")
+            self.files_changed.emit()
+        return created
+
     def _open_context_menu(self, pos: QPoint) -> None:
         if self._project_root is None:
             return
         item = self.tree.itemAt(pos)
+        clip_sources, _is_cut = self._read_clipboard_file_op()
+        has_clip = bool(clip_sources)
+        menu = QMenu(self)
+
         if item is None:
+            paste_act = menu.addAction(
+                "📋 貼上至此專案根目錄 (Ctrl+V)",
+                lambda: self.paste_into_target(""),
+            )
+            paste_act.setEnabled(has_clip)
+            menu.addSeparator()
+            menu.addAction("＋ 新增檔案…", lambda: self.create_new_file(""))
+            menu.addAction("＋ 新增資料夾…", lambda: self.create_new_folder(""))
+            menu.addSeparator()
+            menu.addAction(
+                "在檔案總管顯示專案根目錄",
+                lambda p=self._project_root: self.reveal_path_requested.emit(p),
+            )
+            menu.exec(self.tree.viewport().mapToGlobal(pos))
             return
+
+        if not item.isSelected():
+            self.tree.setCurrentItem(item)
         node = item.data(0, _ROLE_NODE)
         if not isinstance(node, FileNode):
             return
+        nodes = self._selected_nodes()
         abs_path = (self._project_root / node.rel_path).resolve()
+        target_dir = self._target_rel_dir_for_node(node)
 
-        menu = QMenu(self)
-        if not node.is_dir:
+        menu.addAction("複製 (Ctrl+C)", self.copy_selected)
+        menu.addAction("剪下 (Ctrl+X)", self.cut_selected)
+        paste_act = menu.addAction(
+            "📋 貼上 (Ctrl+V)",
+            lambda d=target_dir: self.paste_into_target(d),
+        )
+        paste_act.setEnabled(has_clip)
+        menu.addSeparator()
+        if len(nodes) == 1:
+            menu.addAction("重新命名 (F2)", self.rename_selected)
+        menu.addAction("建立副本", self._duplicate_selected)
+        menu.addAction("刪除 (Del)", self.delete_selected)
+        menu.addSeparator()
+        menu.addAction("＋ 新增檔案…", lambda d=target_dir: self.create_new_file(d))
+        menu.addAction("＋ 新增資料夾…", lambda d=target_dir: self.create_new_folder(d))
+        menu.addSeparator()
+        if not node.is_dir and len(nodes) == 1:
             menu.addAction(
                 "在 VS Code 開啟檔案",
-                lambda: self.open_file_requested.emit(abs_path),
+                lambda p=abs_path: self.open_file_requested.emit(p),
             )
         menu.addAction(
             "在檔案總管顯示 (Explorer)",
-            lambda: self.reveal_path_requested.emit(abs_path),
+            lambda p=abs_path: self.reveal_path_requested.emit(p),
         )
         menu.addAction(
             "複製相對路徑",
-            lambda: QGuiApplication.clipboard().setText(node.rel_path),
+            lambda rel=node.rel_path: QGuiApplication.clipboard().setText(rel),
         )
         menu.exec(self.tree.viewport().mapToGlobal(pos))

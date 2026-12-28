@@ -1,7 +1,9 @@
-"""Safe read-only project file browser and text/image/binary preview core."""
+"""Project file browser and safe Explorer-style file operations core."""
 
 from __future__ import annotations
 
+import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -334,3 +336,217 @@ def read_project_readme(
         if preview.kind == PreviewKind.TEXT and preview.content.strip():
             return name, preview.content
     return None, ""
+
+
+_INVALID_NAME_CHARS = frozenset('<>:"|?*\x00')
+
+
+def _validate_entry_name(name: str) -> str:
+    """Validate a single file or folder name for cross-platform/Windows safety."""
+    clean = name.strip() if isinstance(name, str) else ""
+    if not clean or clean in (".", ".."):
+        raise ValueError("名稱不可為空白、`.` 或 `..`。")
+    if "/" in clean or "\\" in clean:
+        raise ValueError(f"名稱不可包含路徑分隔符號：{clean}")
+    if any(ch in _INVALID_NAME_CHARS or ord(ch) < 32 for ch in clean):
+        raise ValueError(f"名稱包含不合法字元：{clean}")
+    if clean.endswith((".", " ")):
+        raise ValueError(f"名稱不可結尾於句點或空白：{clean}")
+    if clean.casefold() == ".git":
+        raise ValueError("拒絕操作 `.git` 內部目錄。")
+    return clean
+
+
+def _assert_not_git_internal(project_root: Path, target: Path) -> Path:
+    """Ensure `target` is strictly inside `project_root` and never inside `.git`."""
+    root_resolved = project_root.resolve()
+    target_resolved = target.resolve()
+    try:
+        rel = target_resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ValueError(f"路徑超出專案目錄範圍：{target}") from exc
+    if not rel.parts:
+        raise ValueError("拒絕直接修改或刪除專案根目錄。")
+    if rel.parts[0].casefold() == ".git":
+        raise ValueError("拒絕修改 Git 內部目錄 `.git`。")
+    return target_resolved
+
+
+def _resolve_dest_dir(project_root: Path, rel_dir: str) -> Path:
+    """Resolve destination directory strictly inside `project_root` and outside `.git`."""
+    root_resolved = project_root.resolve()
+    target = _resolve_contained(project_root, rel_dir)
+    if target is None or not target.is_dir():
+        raise ValueError(f"目標資料夾不存在或超出專案範圍：{rel_dir}")
+    if target != root_resolved:
+        rel = target.relative_to(root_resolved)
+        if rel.parts and rel.parts[0].casefold() == ".git":
+            raise ValueError("拒絕寫入 Git 內部目錄 `.git`。")
+    return target
+
+
+def unique_destination_path(dest_dir: Path, name: str, *, is_dir: bool = False) -> Path:
+    """Generate a non-colliding Explorer-style copy name (`foo - Copy.txt`)."""
+    candidate = dest_dir / name
+    if not candidate.exists() and not candidate.is_symlink():
+        return candidate
+
+    if is_dir:
+        stem, suffix = name, ""
+    else:
+        p = Path(name)
+        if p.name.startswith(".") and (p.suffix == "" or p.name.count(".") == 1):
+            stem, suffix = name, ""
+        else:
+            stem, suffix = p.stem, p.suffix
+
+    first = dest_dir / f"{stem} - Copy{suffix}"
+    if not first.exists() and not first.is_symlink():
+        return first
+
+    counter = 2
+    while True:
+        next_candidate = dest_dir / f"{stem} - Copy ({counter}){suffix}"
+        if not next_candidate.exists() and not next_candidate.is_symlink():
+            return next_candidate
+        counter += 1
+
+
+def create_project_file(
+    project_root: Path,
+    parent_rel_dir: str,
+    name: str,
+    content: str = "",
+) -> Path:
+    """Create a new UTF-8 file inside a contained project folder."""
+    clean_name = _validate_entry_name(name)
+    parent_dir = _resolve_dest_dir(project_root, parent_rel_dir)
+    target = parent_dir / clean_name
+    if target.exists() or target.is_symlink():
+        raise ValueError(f"檔案或資料夾已存在：{clean_name}")
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+def create_project_folder(
+    project_root: Path,
+    parent_rel_dir: str,
+    name: str,
+) -> Path:
+    """Create a new subfolder inside a contained project folder."""
+    clean_name = _validate_entry_name(name)
+    parent_dir = _resolve_dest_dir(project_root, parent_rel_dir)
+    target = parent_dir / clean_name
+    if target.exists() or target.is_symlink():
+        raise ValueError(f"檔案或資料夾已存在：{clean_name}")
+    target.mkdir()
+    return target
+
+
+def rename_project_entry(
+    project_root: Path,
+    rel_path: str,
+    new_name: str,
+) -> Path:
+    """Rename a file or directory strictly inside `project_root`."""
+    clean_name = _validate_entry_name(new_name)
+    raw_target = _resolve_contained(project_root, rel_path)
+    if raw_target is None or not (raw_target.exists() or raw_target.is_symlink()):
+        raise ValueError(f"找不到要重新命名的項目：{rel_path}")
+    src = _assert_not_git_internal(project_root, raw_target)
+    dst = src.parent / clean_name
+    if src == dst:
+        return dst
+    case_only = src.name.casefold() == clean_name.casefold()
+    if (dst.exists() or dst.is_symlink()) and not case_only:
+        raise ValueError(f"目標名稱已存在：{clean_name}")
+    src.rename(dst)
+    return dst
+
+
+def _prune_nested_paths(paths: Sequence[Path]) -> list[Path]:
+    """Deduplicate paths and drop descendants whose ancestor directory is already included."""
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for p in paths:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(resolved)
+
+    unique.sort(key=lambda item: len(item.parts))
+    kept: list[Path] = []
+    for candidate in unique:
+        if any(ancestor in candidate.parents for ancestor in kept if ancestor.is_dir()):
+            continue
+        kept.append(candidate)
+    return kept
+
+
+def delete_project_entries(
+    project_root: Path,
+    rel_paths: Sequence[str],
+) -> list[Path]:
+    """Safely delete contained files or folders (never root or `.git`)."""
+    targets: list[Path] = []
+    for rel_path in rel_paths:
+        resolved = _resolve_contained(project_root, rel_path)
+        if resolved is None or not (resolved.exists() or resolved.is_symlink()):
+            continue
+        targets.append(_assert_not_git_internal(project_root, resolved))
+
+    deleted: list[Path] = []
+    for target in _prune_nested_paths(targets):
+        if target.is_symlink() or target.is_file():
+            target.unlink(missing_ok=True)
+            deleted.append(target)
+        elif target.is_dir():
+            shutil.rmtree(target)
+            deleted.append(target)
+    return deleted
+
+
+def copy_or_move_entries(
+    project_root: Path,
+    source_paths: Sequence[Path],
+    dest_rel_dir: str,
+    *,
+    move: bool = False,
+) -> list[Path]:
+    """Copy or move files/folders into `dest_rel_dir` with Explorer-style collision handling."""
+    dest_dir = _resolve_dest_dir(project_root, dest_rel_dir)
+    root_resolved = project_root.resolve()
+
+    existing_sources: list[Path] = []
+    for raw in source_paths:
+        candidate = Path(raw)
+        if candidate.exists() or candidate.is_symlink():
+            existing_sources.append(candidate)
+
+    pruned = _prune_nested_paths(existing_sources)
+    results: list[Path] = []
+    for src in pruned:
+        if src.name.casefold() == ".git":
+            raise ValueError("拒絕複製或移動 `.git` 內部目錄。")
+        if move:
+            _assert_not_git_internal(root_resolved, src)
+            if src.parent.resolve() == dest_dir.resolve():
+                continue
+        if src.is_dir():
+            dest_resolved = dest_dir.resolve()
+            if dest_resolved == src or src in dest_resolved.parents:
+                raise ValueError("無法將資料夾複製或移動到自身子目錄中。")
+
+        dst = unique_destination_path(dest_dir, src.name, is_dir=src.is_dir())
+        if move:
+            shutil.move(str(src), str(dst))
+        elif src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+        results.append(dst)
+    return results

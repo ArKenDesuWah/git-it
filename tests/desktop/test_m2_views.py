@@ -860,3 +860,96 @@ def test_dev_ports_dialog_lists_opens_and_releases_ports(qtbot: Any) -> None:
     assert killed == [1111]
     assert dlg.ports_tree.topLevelItem(0).text(0) == "5173"
     dlg.close()
+
+
+def test_files_view_explorer_copy_cut_paste_create_rename_delete(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtCore import QMimeData, QUrl
+
+    from gitit.desktop.files_view import FilesView
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    external = tmp_path / "from-os.txt"
+    external.write_text("os clipboard\n", encoding="utf-8")
+
+    delete_decisions: list[bool] = [False, True]
+    changed_count = 0
+    mime_slot: list[QMimeData | None] = [None]
+
+    def _set_mime(mime: QMimeData | None) -> None:
+        mime_slot[0] = mime
+
+    view = FilesView(
+        confirm_delete=lambda _nodes: delete_decisions.pop(0),
+        clipboard_mime_getter=lambda: mime_slot[0],
+        clipboard_mime_setter=_set_mime,
+    )
+
+    def _on_changed() -> None:
+        nonlocal changed_count
+        changed_count += 1
+
+    view.files_changed.connect(_on_changed)
+    qtbot.addWidget(view)
+    view.set_project(proj)
+
+    # Create folder and file
+    folder = view.create_new_folder("", name="docs")
+    assert folder is not None
+    assert folder.is_dir()
+    created = view.create_new_file("docs", name="intro.md")
+    assert created is not None
+    assert created.is_file()
+    qtbot.waitUntil(
+        lambda: (
+            view.current_preview is not None and view.current_preview.rel_path == "docs/intro.md"
+        ),
+        timeout=4000,
+    )
+
+    # Copy selected file and paste in same folder -> intro - Copy.md
+    assert view.copy_selected() == [created.resolve()]
+    pasted = view.paste_into_target("docs")
+    assert len(pasted) == 1
+    assert pasted[0].name == "intro - Copy.md"
+
+    # Paste an external file placed on the OS clipboard (like Explorer Ctrl+C)
+    ext_mime = QMimeData()
+    ext_mime.setUrls([QUrl.fromLocalFile(str(external))])
+    mime_slot[0] = ext_mime
+    pasted_ext = view.paste_into_target("")
+    assert pasted_ext == [proj / "from-os.txt"]
+    assert (proj / "from-os.txt").read_text(encoding="utf-8") == "os clipboard\n"
+
+    # Simulate Windows Explorer Cut via Preferred DropEffect only (move inside project)
+    win_cut_mime = QMimeData()
+    win_cut_mime.setUrls([QUrl.fromLocalFile(str(proj / "from-os.txt"))])
+    win_cut_mime.setData("Preferred DropEffect", b"\x02\x00\x00\x00")
+    mime_slot[0] = win_cut_mime
+    moved_win = view.paste_into_target("docs")
+    assert moved_win == [(proj / "docs" / "from-os.txt").resolve()]
+    assert not (proj / "from-os.txt").exists()
+    assert mime_slot[0] is None
+
+    # Select moved file, cut via gitit, and move back to project root
+    view.reload_tree(preserve_expanded=True, select_rel_path="docs/from-os.txt")
+    assert view.cut_selected() == [(proj / "docs" / "from-os.txt").resolve()]
+    moved_back = view.paste_into_target("")
+    assert moved_back == [(proj / "from-os.txt").resolve()]
+    assert not (proj / "docs" / "from-os.txt").exists()
+
+    # Rename selected file
+    renamed = view.rename_selected("guide.txt")
+    assert renamed == (proj / "guide.txt").resolve()
+
+    # Delete respects Cancel first, then deletes on Confirm
+    assert view.delete_selected() == []
+    assert (proj / "guide.txt").is_file()
+    deleted = view.delete_selected()
+    assert deleted == [(proj / "guide.txt").resolve()]
+    assert not (proj / "guide.txt").exists()
+    assert changed_count >= 6
+    view.shutdown()

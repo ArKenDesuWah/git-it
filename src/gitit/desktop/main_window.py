@@ -847,6 +847,7 @@ class DevManagerWindow(QMainWindow):
         self.files_view.open_file_requested.connect(self._on_open_file_in_editor)
         self.files_view.reveal_path_requested.connect(self._on_reveal_in_explorer)
         self.files_view.file_saved.connect(self._on_project_file_saved)
+        self.files_view.files_changed.connect(self._on_project_files_changed)
         self.files_view.zoom_changed.connect(self._on_text_zoom_changed)
         self.files_view.status_message.connect(lambda msg, tone: self.show_banner(msg, tone=tone))
         self.overview_view.set_zoom_percent(self._config.ui_state.text_zoom_percent)
@@ -952,6 +953,11 @@ class DevManagerWindow(QMainWindow):
             self.files_view.save_current_file()
 
     def _on_project_file_saved(self, _saved_path: Path) -> None:
+        self._last_snapshot = None
+        self.refresh_active_project(silent=True)
+        self._refresh_hero_icon_and_overview()
+
+    def _on_project_files_changed(self) -> None:
         self._last_snapshot = None
         self.refresh_active_project(silent=True)
         self._refresh_hero_icon_and_overview()
