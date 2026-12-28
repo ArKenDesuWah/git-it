@@ -121,3 +121,98 @@ def test_custom_icon_override_and_missing_fallback(tmp_path: Path) -> None:
     assert res_missing.kind == IconSourceKind.CREST
     assert res_missing.icon_path is None
     assert res_missing.crest.style == StackCrestStyle.SYSTEMS
+
+
+def test_detects_public_icons_largest_resolution_without_manifest(tmp_path: Path) -> None:
+    proj = tmp_path / "ext-app"
+    icons = proj / "public" / "icons"
+    icons.mkdir(parents=True)
+    for size in (16, 48, 128):
+        (icons / f"icon-{size}.png").write_bytes(b"\x89PNG")
+
+    res = resolve_project_icon(proj, ("Chrome Ext",))
+    assert res.kind == IconSourceKind.DETECTED
+    assert res.icon_path == (icons / "icon-128.png").resolve()
+    assert res.source_label == "public/icons/icon-128.png"
+
+
+def test_detects_public_manifest_webmanifest_package_json_html_and_tauri(tmp_path: Path) -> None:
+    # 1. public/manifest.json (Vite Chrome Ext layout)
+    ext_proj = tmp_path / "vite-ext"
+    ext_icons = ext_proj / "public" / "icons"
+    ext_icons.mkdir(parents=True)
+    (ext_icons / "icon-48.png").write_bytes(b"\x89PNG")
+    (ext_icons / "icon-128.png").write_bytes(b"\x89PNG")
+    (ext_proj / "public" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "manifest_version": 3,
+                "icons": {"48": "icons/icon-48.png", "128": "icons/icon-128.png"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ext = resolve_project_icon(ext_proj, ("Chrome Ext",))
+    assert res_ext.icon_path == (ext_icons / "icon-128.png").resolve()
+    assert "public/manifest.json" in res_ext.source_label
+
+    # 2. PWA public/manifest.webmanifest with web-root `/icons/...` and traversal guard
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"\x89PNG")
+    pwa_proj = tmp_path / "pwa-app"
+    pwa_icons = pwa_proj / "public" / "icons"
+    pwa_icons.mkdir(parents=True)
+    (pwa_icons / "icon-192.png").write_bytes(b"\x89PNG")
+    (pwa_icons / "icon-512.png").write_bytes(b"\x89PNG")
+    (pwa_proj / "public" / "manifest.webmanifest").write_text(
+        json.dumps(
+            {
+                "icons": [
+                    {"src": "../outside.png", "sizes": "1024x1024"},
+                    {"src": "/icons/icon-192.png", "sizes": "192x192"},
+                    {"src": "/icons/icon-512.png", "sizes": "512x512"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_pwa = resolve_project_icon(pwa_proj, ("React/Vite",))
+    assert res_pwa.icon_path == (pwa_icons / "icon-512.png").resolve()
+
+    # 3. package.json Electron build.win.icon
+    elec_proj = tmp_path / "electron-app"
+    res_dir = elec_proj / "build"
+    res_dir.mkdir(parents=True)
+    win_ico = res_dir / "custom.ico"
+    win_ico.write_bytes(b"\x00\x00\x01\x00")
+    (elec_proj / "package.json").write_text(
+        json.dumps({"name": "elec", "build": {"win": {"icon": "build/custom.ico"}}}),
+        encoding="utf-8",
+    )
+    res_elec = resolve_project_icon(elec_proj, ("Node",))
+    assert res_elec.icon_path == win_ico.resolve()
+    assert "package.json" in res_elec.source_label
+
+    # 4. index.html <link rel="icon"> pointing to custom brand SVG
+    html_proj = tmp_path / "html-app"
+    brand_dir = html_proj / "public" / "brand"
+    brand_dir.mkdir(parents=True)
+    mark_svg = brand_dir / "mark.svg"
+    mark_svg.write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+    (html_proj / "index.html").write_text(
+        '<head><link rel="icon" href="/brand/mark.svg?v=1"></head>',
+        encoding="utf-8",
+    )
+    res_html = resolve_project_icon(html_proj, ("Vite",))
+    assert res_html.icon_path == mark_svg.resolve()
+    assert "index.html" in res_html.source_label
+
+    # 5. src-tauri/icons/128x128.png
+    tauri_proj = tmp_path / "tauri-app"
+    tauri_icons = tauri_proj / "src-tauri" / "icons"
+    tauri_icons.mkdir(parents=True)
+    (tauri_icons / "32x32.png").write_bytes(b"\x89PNG")
+    t128 = tauri_icons / "128x128.png"
+    t128.write_bytes(b"\x89PNG")
+    res_tauri = resolve_project_icon(tauri_proj, ("Rust",))
+    assert res_tauri.icon_path == t128.resolve()
