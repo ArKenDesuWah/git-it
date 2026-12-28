@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import codecs
 import shutil
+import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QPoint, QProcess, QProcessEnvironment, Qt, Signal
+from PySide6.QtCore import QMimeData, QPoint, QProcess, QProcessEnvironment, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDrag,
@@ -16,9 +19,11 @@ from PySide6.QtGui import (
     QDragMoveEvent,
     QDropEvent,
     QGuiApplication,
+    QKeyEvent,
     QMouseEvent,
     QPainter,
     QPaintEvent,
+    QTextCursor,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -26,9 +31,11 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -39,21 +46,140 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from gitit.desktop.ansi_console import (
+    AnsiSpan,
+    AnsiStreamParser,
+    AnsiStyle,
+    append_ansi_spans,
+)
 from gitit.desktop.workers import TaskRunner
 from gitit.scripts_ops import (
     ProjectScript,
     append_extra_args,
     discover_project_scripts,
     parse_command_args,
+    resolve_project_executable,
 )
+from gitit.theme import TWILIGHT_FORGE, ThemeTokens
 from gitit.uv_ops import UvClient, UvProjectInfo, build_clean_project_env, inspect_uv_project
-from gitit.workspace import CustomScriptDef, get_workspace_config_path
+from gitit.workspace import CustomScriptDef, get_workspace_config_path, normalize_project_key
 
 _SCRIPT_MIME_TYPE = "application/x-gitit-script-id"
+_IDLE_CMD_TEXT = "待命 — 點擊上方 ▶ Run 即可即時檢視輸出"
+
+
+def _make_utf8_decoder() -> codecs.IncrementalDecoder:
+    return codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+
+@dataclass(frozen=True)
+class RunningInlineSession:
+    """Snapshot of a currently running built-in Live Output console session."""
+
+    project_key: str
+    project_name: str
+    command: str
+    pid: int
+
+
+@dataclass
+class _ProjectConsoleSession:
+    """Isolated built-in console state and subprocess handle for one project."""
+
+    project_key: str
+    viewer: QPlainTextEdit
+    project_name: str = ""
+    ansi_parser: AnsiStreamParser = field(default_factory=AnsiStreamParser)
+    utf8_decoder: codecs.IncrementalDecoder = field(default_factory=_make_utf8_decoder)
+    process: QProcess | None = None
+    process_start_ts: float = 0.0
+    cmd_label_text: str = _IDLE_CMD_TEXT
+    exit_badge_text: str = ""
+    exit_badge_object_name: str = "badgeStack"
+    exit_badge_visible: bool = False
+    last_exit_code: int | None = None
+    command_history: list[str] = field(default_factory=list)
+    history_index: int = 0
+
+    @property
+    def is_running(self) -> bool:
+        return self.process is not None and self.process.state() != QProcess.ProcessState.NotRunning
+
+
+def _powershell_executable(search_path: str | None = None) -> str:
+    return shutil.which("pwsh", path=search_path) or shutil.which("pwsh") or "powershell.exe"
+
+
+def _has_unquoted_shell_operator(raw: str) -> bool:
+    quote: str | None = None
+    for idx, ch in enumerate(raw):
+        if ch in ("'", '"'):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            continue
+        if quote is not None:
+            continue
+        if ch in ("|", ";", ">", "<"):
+            return True
+        if ch == "&" and idx + 1 < len(raw) and raw[idx + 1] == "&":
+            return True
+    return False
+
+
+def _resolve_interactive_command(
+    raw: str,
+    project_dir: Path,
+    *,
+    search_path: str | None = None,
+) -> list[str]:
+    """Resolve user-entered console text into a safe list-argument command."""
+    clean = raw.strip()
+    if not clean:
+        return []
+    tokens = list(parse_command_args(clean))
+    if tokens and not _has_unquoted_shell_operator(clean):
+        first = tokens[0]
+        lower_first = first.lower()
+        if lower_first.endswith(".ps1"):
+            return [_powershell_executable(search_path), "-NoProfile", "-File", *tokens]
+        if lower_first.endswith((".bat", ".cmd")) and sys.platform == "win32":
+            return ["cmd.exe", "/c", *tokens]
+        if (
+            shutil.which(first, path=search_path)
+            or shutil.which(first)
+            or Path(first).is_file()
+            or (project_dir / first).is_file()
+        ):
+            return tokens
+
+    if sys.platform == "win32":
+        return [_powershell_executable(search_path), "-NoProfile", "-Command", clean]
+    return ["/bin/sh", "-c", clean]
+
+
+class _ConsoleCommandInput(QLineEdit):
+    """Single-line terminal command input supporting Up/Down history recall."""
+
+    history_prev = Signal()
+    history_next = Signal()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Up:
+            self.history_prev.emit()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Down:
+            self.history_next.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class _DraggableScriptRow(QFrame):
@@ -172,7 +298,10 @@ class _ScriptsDropContainer(QWidget):
         self.update()
         event.acceptProposedAction()
         if script_id:
-            self.script_dropped.emit(script_id, insert_idx)
+            # Defer emission until Windows OLE DoDragDrop unwinds
+            QTimer.singleShot(
+                0, lambda sid=script_id, idx=insert_idx: self.script_dropped.emit(sid, idx)
+            )
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         super().paintEvent(event)
@@ -198,18 +327,20 @@ class _ScriptsDropContainer(QWidget):
 
 
 class CustomScriptDialog(QDialog):
-    """Add or edit a per-project custom script stored in ~/.config/gitit/workspace.json."""
+    """Add or edit a per-project custom script or `.exe` stored in workspace.json."""
 
     def __init__(
         self,
         *,
         project_name: str = "project",
+        project_dir: Path | None = None,
         existing: CustomScriptDef | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("編輯自訂指令" if existing else "新增專案自訂指令")
-        self.setMinimumWidth(460)
+        self._project_dir = project_dir
+        self.setWindowTitle("編輯自訂指令 / 執行檔" if existing else "新增自訂指令或執行檔 (.exe)")
+        self.setMinimumWidth(480)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -227,14 +358,23 @@ class CustomScriptDialog(QDialog):
         self.name_input = QLineEdit(existing.name if existing else "")
         self.name_input.setPlaceholderText("例如：dev、start、build-win")
 
+        cmd_row = QHBoxLayout()
+        cmd_row.setSpacing(6)
         self.command_input = QLineEdit(" ".join(existing.command) if existing else "")
-        self.command_input.setPlaceholderText(f"例如：uv run {project_name} --dev")
+        self.command_input.setPlaceholderText(
+            f"例如：uv run {project_name} --dev 或 dist/{project_name}/{project_name}.exe"
+        )
+        self.browse_exe_btn = QPushButton("📁 .exe…")
+        self.browse_exe_btn.setToolTip("瀏覽並選取專案內或本機的 .exe / .bat / .ps1")
+        self.browse_exe_btn.clicked.connect(self._browse_executable)
+        cmd_row.addWidget(self.command_input, 1)
+        cmd_row.addWidget(self.browse_exe_btn)
 
         self.prefer_terminal_check = QCheckBox("預設強調使用外部終端機開啟 (↗ Terminal)")
         self.prefer_terminal_check.setChecked(existing.prefer_terminal if existing else True)
 
         form.addRow("指令名稱：", self.name_input)
-        form.addRow("完整指令：", self.command_input)
+        form.addRow("完整指令：", cmd_row)
         form.addRow("", self.prefer_terminal_check)
         layout.addLayout(form)
 
@@ -244,6 +384,32 @@ class CustomScriptDialog(QDialog):
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def _browse_executable(self) -> None:
+        start_dir = self._project_dir or Path.cwd()
+        if self._project_dir is not None and (self._project_dir / "dist").is_dir():
+            start_dir = self._project_dir / "dist"
+        picked, _filt = QFileDialog.getOpenFileName(
+            self,
+            "選擇執行檔或腳本",
+            str(start_dir),
+            "Executables (*.exe *.bat *.cmd *.ps1);;All Files (*.*)",
+        )
+        if not picked:
+            return
+        chosen = Path(picked)
+        display_path = str(chosen)
+        if self._project_dir is not None:
+            try:
+                display_path = chosen.resolve().relative_to(self._project_dir.resolve()).as_posix()
+            except ValueError:
+                display_path = str(chosen)
+        quoted = f'"{display_path}"' if " " in display_path else display_path
+        self.command_input.setText(quoted)
+        if not self.name_input.text().strip():
+            self.name_input.setText(chosen.stem)
+        if chosen.suffix.lower() == ".exe":
+            self.prefer_terminal_check.setChecked(False)
 
     def _validate_and_accept(self) -> None:
         if not self.name_input.text().strip():
@@ -270,28 +436,41 @@ class ScriptsEnvView(QWidget):
     run_in_terminal_requested = Signal(object, list)  # Path, list[str] command
     custom_scripts_changed = Signal(object, list)  # Path, list[CustomScriptDef]
     script_order_changed = Signal(object, list)  # Path, list[str] ordered script_ids
+    script_label_changed = Signal(object, str, object)  # Path, script_id, label | None
+    script_prefer_terminal_changed = Signal(object, str, object)  # Path, script_id, bool | None
+    bind_launch_script_requested = Signal(object, str, bool)  # Path, script_id, in_terminal
+    unbind_launch_script_requested = Signal(object)  # Path
     open_file_requested = Signal(object)  # Path (setting/script file to open in editor)
     status_message = Signal(str, str)  # message, tone ("info" | "success" | "warning" | "error")
+    inline_process_state_changed = Signal(str, bool, int)  # project_key, running, pid
+    scripts_refreshed = Signal()
 
     def __init__(
         self,
         *,
+        tokens: ThemeTokens = TWILIGHT_FORGE,
         uv_factory: Callable[[Path], UvClient] = UvClient,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._tokens = tokens
         self._project_dir: Path | None = None
+        self._active_project_key: str | None = None
         self._config_path: Path | None = None
         self._custom_scripts: list[CustomScriptDef] = []
         self._script_order: list[str] = []
+        self._script_labels: dict[str, str] = {}
+        self._script_prefer_terminal: dict[str, bool] = {}
+        self._project_display_name: str | None = None
+        self._bound_launch_script_id: str | None = None
+        self._bound_launch_in_terminal = False
+        self._bound_launch_is_explicit = False
         self._scripts: list[ProjectScript] = []
         self._uv_info = UvProjectInfo(is_uv_project=False)
         self._uv_factory = uv_factory
         self._runner = TaskRunner(self, max_threads=2)
         self._uv_busy = False
-
-        self._process: QProcess | None = None
-        self._process_start_ts = 0.0
+        self._sessions: dict[str, _ProjectConsoleSession] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(12, 10, 12, 12)
@@ -335,6 +514,14 @@ class ScriptsEnvView(QWidget):
         sc_header.addWidget(self._config_files_btn)
         sc_header.addWidget(rescan_btn)
         sc_layout.addLayout(sc_header)
+
+        self._launch_hint_label = QLabel(
+            "💡 未固定綁定時，右上角 ▶ LAUNCH 預設執行清單第 1 個腳本"
+            "（可將開啟程式拖曳至最前、右鍵固定綁定，或點 + Add 加入 .exe）。"
+        )
+        self._launch_hint_label.setObjectName("mutedText")
+        self._launch_hint_label.setWordWrap(True)
+        sc_layout.addWidget(self._launch_hint_label)
 
         self.extra_args_input = QLineEdit()
         self.extra_args_input.setPlaceholderText(
@@ -434,16 +621,17 @@ class ScriptsEnvView(QWidget):
         top_split.setSizes([660, 420])
 
         # ==================== Bottom Pane: Live Output Console ====================
-        console_card = QFrame()
-        console_card.setObjectName("card")
-        con_layout = QVBoxLayout(console_card)
+        self._console_card = QFrame()
+        self._console_card.setObjectName("consoleCard")
+        self._console_card.setProperty("running", "false")
+        con_layout = QVBoxLayout(self._console_card)
         con_layout.setContentsMargins(12, 8, 12, 10)
         con_layout.setSpacing(6)
 
         con_header = QHBoxLayout()
         con_title = QLabel("LIVE OUTPUT")
         con_title.setObjectName("sectionTitle")
-        self._cmd_label = QLabel("待命 — 點擊上方 ▶ Run 即可即時檢視輸出")
+        self._cmd_label = QLabel(_IDLE_CMD_TEXT)
         self._cmd_label.setObjectName("monoText")
         self._exit_badge = QLabel("")
         self._exit_badge.setObjectName("badgeStack")
@@ -454,17 +642,16 @@ class ScriptsEnvView(QWidget):
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_running_process)
 
-        self.console_viewer = QPlainTextEdit()
-        self.console_viewer.setObjectName("consoleViewer")
-        self.console_viewer.setReadOnly(True)
-        self.console_viewer.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._console_stack = QStackedWidget()
+        self._idle_console_viewer = self._create_console_viewer()
+        self._console_stack.addWidget(self._idle_console_viewer)
 
         copy_btn = QPushButton("Copy")
         copy_btn.clicked.connect(
             lambda: QGuiApplication.clipboard().setText(self.console_viewer.toPlainText())
         )
         clear_btn = QPushButton("Clear")
-        clear_btn.clicked.connect(self.console_viewer.clear)
+        clear_btn.clicked.connect(self._clear_console)
 
         con_header.addWidget(con_title)
         con_header.addWidget(self._cmd_label, 1)
@@ -474,9 +661,37 @@ class ScriptsEnvView(QWidget):
         con_header.addWidget(clear_btn)
         con_layout.addLayout(con_header)
 
-        con_layout.addWidget(self.console_viewer, 1)
+        con_layout.addWidget(self._console_stack, 1)
 
-        vertical_split.addWidget(console_card)
+        self._prompt_bar = QFrame()
+        self._prompt_bar.setObjectName("consolePromptBar")
+        prompt_layout = QHBoxLayout(self._prompt_bar)
+        prompt_layout.setContentsMargins(8, 5, 8, 5)
+        prompt_layout.setSpacing(8)
+
+        self._prompt_badge = QLabel("$ >")
+        self._prompt_badge.setObjectName("consolePromptBadge")
+        self._prompt_badge.setProperty("state", "idle")
+
+        self.command_input = _ConsoleCommandInput()
+        self.command_input.setObjectName("consolePromptInput")
+        self.command_input.setPlaceholderText(
+            "在此輸入指令並按 Enter 執行（支援 .ps1 與 ↑/↓ 歷史指令）…"
+        )
+        self.command_input.returnPressed.connect(self.submit_console_input)
+        self.command_input.history_prev.connect(lambda: self._navigate_console_history(-1))
+        self.command_input.history_next.connect(lambda: self._navigate_console_history(1))
+
+        self._prompt_submit_btn = QPushButton("↵ Run")
+        self._prompt_submit_btn.setToolTip("執行指令（或於執行中送出文字至 stdin）")
+        self._prompt_submit_btn.clicked.connect(self.submit_console_input)
+
+        prompt_layout.addWidget(self._prompt_badge)
+        prompt_layout.addWidget(self.command_input, 1)
+        prompt_layout.addWidget(self._prompt_submit_btn)
+        con_layout.addWidget(self._prompt_bar)
+
+        vertical_split.addWidget(self._console_card)
         vertical_split.setSizes([440, 240])
 
     @property
@@ -484,10 +699,205 @@ class ScriptsEnvView(QWidget):
         return tuple(self._scripts)
 
     @property
-    def is_process_running(self) -> bool:
-        return (
-            self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
+    def console_viewer(self) -> QPlainTextEdit:
+        """Return the active project's isolated output console viewer."""
+        session = self._active_session()
+        return session.viewer if session is not None else self._idle_console_viewer
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        """Update active ThemeTokens used for rendering ANSI console colors."""
+        self._tokens = tokens
+
+    def _create_console_viewer(self) -> QPlainTextEdit:
+        viewer = QPlainTextEdit()
+        viewer.setObjectName("consoleViewer")
+        viewer.setReadOnly(True)
+        viewer.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        viewer.setMaximumBlockCount(5000)
+        return viewer
+
+    def _active_session(self) -> _ProjectConsoleSession | None:
+        if self._active_project_key is None:
+            return None
+        return self._sessions.get(self._active_project_key)
+
+    def _get_or_create_session(self, project_key: str) -> _ProjectConsoleSession:
+        existing = self._sessions.get(project_key)
+        if existing is not None:
+            return existing
+        viewer = self._create_console_viewer()
+        self._console_stack.addWidget(viewer)
+        session = _ProjectConsoleSession(project_key=project_key, viewer=viewer)
+        self._sessions[project_key] = session
+        return session
+
+    def _sync_console_header(self) -> None:
+        session = self._active_session()
+        is_running = bool(session is not None and session.is_running)
+        self._console_card.setProperty("running", "true" if is_running else "false")
+        self._console_card.style().unpolish(self._console_card)
+        self._console_card.style().polish(self._console_card)
+        if session is None:
+            self._console_stack.setCurrentWidget(self._idle_console_viewer)
+            self._cmd_label.setText(_IDLE_CMD_TEXT)
+            self._exit_badge.setText("")
+            self._exit_badge.setVisible(False)
+            self.stop_btn.setEnabled(False)
+            self._set_prompt_state(
+                "$ >",
+                "idle",
+                placeholder="請先選擇專案…",
+                submit_text="↵ Run",
+                enabled=False,
+            )
+            return
+        self._console_stack.setCurrentWidget(session.viewer)
+        self._cmd_label.setText(session.cmd_label_text)
+        self._exit_badge.setText(session.exit_badge_text)
+        self._exit_badge.setObjectName(session.exit_badge_object_name)
+        self._exit_badge.style().unpolish(self._exit_badge)
+        self._exit_badge.style().polish(self._exit_badge)
+        self._exit_badge.setVisible(session.exit_badge_visible)
+        self.stop_btn.setEnabled(is_running)
+        if is_running:
+            self._set_prompt_state(
+                "● 執行中 >",
+                "running",
+                placeholder="指令執行中 — 輸入文字按 Enter 可送出至標準輸入 (stdin)…",
+                submit_text="↵ Send",
+                enabled=True,
+            )
+        elif session.last_exit_code == 0:
+            self._set_prompt_state(
+                "✓ 完成 >",
+                "done",
+                placeholder="已完成 — 輸入下一個指令並按 Enter 執行（↑/↓ 歷史指令）…",
+                submit_text="↵ Run",
+                enabled=True,
+            )
+        elif session.last_exit_code is not None:
+            self._set_prompt_state(
+                f"✕ Exit {session.last_exit_code} >",
+                "error",
+                placeholder="指令已結束 — 可輸入新指令並按 Enter 執行（↑/↓ 歷史指令）…",
+                submit_text="↵ Run",
+                enabled=True,
+            )
+        else:
+            self._set_prompt_state(
+                "$ >",
+                "idle",
+                placeholder="在此輸入指令並按 Enter 執行（支援 .ps1 與 ↑/↓ 歷史指令）…",
+                submit_text="↵ Run",
+                enabled=True,
+            )
+
+    def _set_prompt_state(
+        self,
+        label: str,
+        state: str,
+        *,
+        placeholder: str,
+        submit_text: str,
+        enabled: bool,
+    ) -> None:
+        self._prompt_badge.setText(label)
+        self._prompt_badge.setProperty("state", state)
+        self._prompt_badge.style().unpolish(self._prompt_badge)
+        self._prompt_badge.style().polish(self._prompt_badge)
+        self.command_input.setPlaceholderText(placeholder)
+        self.command_input.setEnabled(enabled)
+        self._prompt_submit_btn.setText(submit_text)
+        self._prompt_submit_btn.setEnabled(enabled)
+
+    def _clear_session_console(self, session: _ProjectConsoleSession) -> None:
+        session.viewer.clear()
+        session.ansi_parser.reset()
+
+    def _clear_console(self) -> None:
+        session = self._active_session()
+        if session is not None:
+            self._clear_session_console(session)
+        else:
+            self._idle_console_viewer.clear()
+
+    def _append_session_plain(self, session: _ProjectConsoleSession, text: str) -> None:
+        if not text:
+            return
+        append_ansi_spans(
+            session.viewer,
+            [AnsiSpan(text=text, style=AnsiStyle())],
+            tokens=self._tokens,
         )
+
+    def _append_session_ansi(self, session: _ProjectConsoleSession, chunk: str) -> None:
+        if not chunk:
+            return
+        spans = session.ansi_parser.feed(chunk)
+        if spans:
+            append_ansi_spans(session.viewer, spans, tokens=self._tokens)
+
+    def _flush_session_streams(self, session: _ProjectConsoleSession) -> None:
+        tail_text = session.utf8_decoder.decode(b"", final=True)
+        if tail_text:
+            self._append_session_ansi(session, tail_text)
+        tail_spans = session.ansi_parser.flush()
+        if tail_spans:
+            append_ansi_spans(session.viewer, tail_spans, tokens=self._tokens)
+        cursor = session.viewer.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        session.viewer.setTextCursor(cursor)
+
+    @property
+    def is_process_running(self) -> bool:
+        session = self._active_session()
+        return bool(session is not None and session.is_running)
+
+    def is_project_running(self, project_dir: Path | str) -> bool:
+        """Return True if the given project currently has a running inline console process."""
+        key = normalize_project_key(project_dir)
+        session = self._sessions.get(key)
+        return bool(session is not None and session.is_running)
+
+    def running_inline_processes(self) -> dict[str, int]:
+        """Return mapping of project keys to live PIDs for all running inline consoles."""
+        active: dict[str, int] = {}
+        for key, session in self._sessions.items():
+            if session.is_running and session.process is not None:
+                active[key] = int(session.process.processId())
+        return active
+
+    def running_inline_sessions(self) -> list[RunningInlineSession]:
+        """Return metadata snapshots for all currently running Live Output sessions."""
+        running: list[RunningInlineSession] = []
+        for key, session in self._sessions.items():
+            if session.is_running and session.process is not None:
+                running.append(
+                    RunningInlineSession(
+                        project_key=key,
+                        project_name=session.project_name or Path(key).name or key,
+                        command=session.cmd_label_text,
+                        pid=int(session.process.processId()),
+                    )
+                )
+        return running
+
+    def stop_project_process(self, project_key: str) -> bool:
+        """Stop the running inline process for `project_key` if active."""
+        session = self._sessions.get(project_key)
+        if session is None or not session.is_running:
+            return False
+        self._stop_session_process(session)
+        return True
+
+    def stop_all_processes(self) -> int:
+        """Stop all currently running inline processes and return the count stopped."""
+        stopped = 0
+        for session in list(self._sessions.values()):
+            if session.is_running:
+                self._stop_session_process(session)
+                stopped += 1
+        return stopped
 
     def set_project(
         self,
@@ -495,16 +905,71 @@ class ScriptsEnvView(QWidget):
         *,
         custom_scripts: Sequence[CustomScriptDef] = (),
         script_order: Sequence[str] = (),
+        script_labels: Mapping[str, str] | None = None,
+        script_prefer_terminal: Mapping[str, bool] | None = None,
+        project_display_name: str | None = None,
+        bound_launch_script_id: str | None = None,
+        bound_launch_in_terminal: bool = False,
         config_path: Path | None = None,
     ) -> None:
-        changed_dir = project_dir != self._project_dir
+        new_key = normalize_project_key(project_dir) if project_dir is not None else None
+        changed_dir = new_key != self._active_project_key
         self._project_dir = project_dir
+        self._active_project_key = new_key
         self._config_path = config_path
         self._custom_scripts = list(custom_scripts)
         self._script_order = list(script_order)
+        self._script_labels = dict(script_labels) if script_labels else {}
+        self._script_prefer_terminal = (
+            dict(script_prefer_terminal) if script_prefer_terminal else {}
+        )
+        self._bound_launch_script_id = bound_launch_script_id
+        self._bound_launch_in_terminal = bool(bound_launch_in_terminal)
+        self._project_display_name = (
+            project_display_name.strip()
+            if isinstance(project_display_name, str) and project_display_name.strip()
+            else None
+        )
+        if new_key is not None:
+            session = self._get_or_create_session(new_key)
+            if project_dir is not None:
+                session.project_name = self._project_display_name or project_dir.name
         if changed_dir:
             self.extra_args_input.clear()
+        self._sync_console_header()
         self.refresh_project()
+
+    def set_bound_launch_script(
+        self,
+        script_id: str | None,
+        *,
+        in_terminal: bool = False,
+        explicit: bool = False,
+    ) -> None:
+        """Highlight which script is currently bound to (or defaulted by) Hero LAUNCH."""
+        clean_id = script_id.strip() if isinstance(script_id, str) and script_id.strip() else None
+        new_in_term = bool(in_terminal) if clean_id else False
+        new_explicit = bool(explicit) if clean_id else False
+        if (
+            clean_id == self._bound_launch_script_id
+            and new_in_term == self._bound_launch_in_terminal
+            and new_explicit == self._bound_launch_is_explicit
+        ):
+            return
+        self._bound_launch_script_id = clean_id
+        self._bound_launch_in_terminal = new_in_term
+        self._bound_launch_is_explicit = new_explicit
+        self._render_scripts()
+
+    def set_project_display_name(self, display_name: str | None) -> None:
+        """Update cached project display name used for active console alerts."""
+        clean = (
+            display_name.strip() if isinstance(display_name, str) and display_name.strip() else None
+        )
+        self._project_display_name = clean
+        session = self._active_session()
+        if session is not None and self._project_dir is not None:
+            session.project_name = clean or self._project_dir.name
 
     def refresh_project(self) -> None:
         if self._project_dir is None or not self._project_dir.is_dir():
@@ -514,6 +979,7 @@ class ScriptsEnvView(QWidget):
             self._config_files_btn.setEnabled(False)
             self._render_scripts()
             self._render_uv_panel()
+            self.scripts_refreshed.emit()
             return
 
         self._add_script_btn.setEnabled(True)
@@ -522,11 +988,24 @@ class ScriptsEnvView(QWidget):
             self._project_dir,
             custom_scripts=self._custom_scripts,
             script_order=self._script_order,
+            script_labels=self._script_labels,
+            script_prefer_terminal=self._script_prefer_terminal,
             config_path=self._config_path,
         )
         self._uv_info = inspect_uv_project(self._project_dir)
         self._render_scripts()
         self._render_uv_panel()
+        self.scripts_refreshed.emit()
+
+    def _apply_script_order_in_memory(self, ordered_ids: list[str]) -> None:
+        by_id = {s.script_id: s for s in self._scripts}
+        reordered = [by_id[sid] for sid in ordered_ids if sid in by_id]
+        reordered.extend(s for s in self._scripts if s.script_id not in ordered_ids)
+        self._scripts = reordered
+        self._script_order = ordered_ids
+        if self._project_dir is not None:
+            self.script_order_changed.emit(self._project_dir, list(self._script_order))
+        self._render_scripts()
 
     def move_script(self, script_id: str, direction: str) -> bool:
         """Reorder any project script (`up`, `down`, `top`, `bottom`) and persist order."""
@@ -555,9 +1034,7 @@ class ScriptsEnvView(QWidget):
         else:
             return False
 
-        self._script_order = ids
-        self.script_order_changed.emit(self._project_dir, list(self._script_order))
-        self.refresh_project()
+        self._apply_script_order_in_memory(ids)
         return True
 
     def reorder_script_drop(self, script_id: str, insert_index: int) -> bool:
@@ -575,9 +1052,7 @@ class ScriptsEnvView(QWidget):
         if from_idx < clamped:
             clamped -= 1
         ids.insert(clamped, moved)
-        self._script_order = ids
-        self.script_order_changed.emit(self._project_dir, list(self._script_order))
-        self.refresh_project()
+        self._apply_script_order_in_memory(ids)
         return True
 
     def _populate_config_files_menu(self) -> None:
@@ -598,6 +1073,64 @@ class ScriptsEnvView(QWidget):
             lambda p=ws_cfg: self.open_file_requested.emit(p),
         )
 
+    def set_script_label(self, script_id: str, label: str | None) -> bool:
+        """Set or clear a custom display label for `script_id` and emit persistence signal."""
+        clean_id = script_id.strip()
+        if self._project_dir is None or not clean_id:
+            return False
+        matched = next((s for s in self._scripts if s.script_id == clean_id), None)
+        clean = label.strip() if isinstance(label, str) and label.strip() else None
+        if clean is None or (matched is not None and clean == matched.name):
+            self._script_labels.pop(clean_id, None)
+            persisted: str | None = None
+        else:
+            self._script_labels[clean_id] = clean
+            persisted = clean
+        self.script_label_changed.emit(self._project_dir, clean_id, persisted)
+        self.refresh_project()
+        return True
+
+    def set_script_prefer_terminal(self, script_id: str, prefer_terminal: bool) -> bool:
+        """Toggle primary amber highlight between `↗ Terminal` and `▶ Run` for a script."""
+        clean_id = script_id.strip()
+        if self._project_dir is None or not clean_id:
+            return False
+        matched = next((s for s in self._scripts if s.script_id == clean_id), None)
+        if matched is not None and matched.is_custom and matched.custom_index is not None:
+            existing = self._custom_scripts[matched.custom_index]
+            return self.update_custom_script(
+                matched.custom_index,
+                replace(existing, prefer_terminal=bool(prefer_terminal)),
+            )
+        flag = bool(prefer_terminal)
+        self._script_prefer_terminal[clean_id] = flag
+        self.script_prefer_terminal_changed.emit(self._project_dir, clean_id, flag)
+        self.refresh_project()
+        return True
+
+    def _prompt_rename_script(self, script: ProjectScript) -> None:
+        if script.is_custom and script.custom_index is not None:
+            text, ok = QInputDialog.getText(
+                self,
+                "重新命名自訂指令",
+                "輸入新的指令顯示名稱：",
+                text=script.name,
+            )
+            if ok and text.strip():
+                existing = self._custom_scripts[script.custom_index]
+                self.update_custom_script(script.custom_index, replace(existing, name=text.strip()))
+            return
+
+        text, ok = QInputDialog.getText(
+            self,
+            "重新命名腳本顯示名稱",
+            f"輸入易讀的顯示名稱（留白則還原預設：{script.name}）：\n"
+            "僅存於 gitit 本機設定，不會修改專案檔案。",
+            text=script.display_name,
+        )
+        if ok:
+            self.set_script_label(script.script_id, text.strip() or None)
+
     def _open_script_context_menu(
         self,
         row: QFrame,
@@ -607,6 +1140,57 @@ class ScriptsEnvView(QWidget):
         total_rows: int,
     ) -> None:
         menu = QMenu(row)
+        if self._project_dir is not None:
+            proj_dir = self._project_dir
+            is_bound_inline = (
+                self._bound_launch_script_id == script.script_id
+                and not self._bound_launch_in_terminal
+            )
+            is_bound_term = (
+                self._bound_launch_script_id == script.script_id and self._bound_launch_in_terminal
+            )
+            bind_inline_act = menu.addAction(
+                "🎯 設為預設 LAUNCH（內建主控台）",
+                lambda p=proj_dir, sid=script.script_id: self.bind_launch_script_requested.emit(
+                    p, sid, False
+                ),
+            )
+            bind_inline_act.setCheckable(True)
+            bind_inline_act.setChecked(is_bound_inline)
+            bind_term_act = menu.addAction(
+                "🎯 設為預設 LAUNCH（外部終端機）",
+                lambda p=proj_dir, sid=script.script_id: self.bind_launch_script_requested.emit(
+                    p, sid, True
+                ),
+            )
+            bind_term_act.setCheckable(True)
+            bind_term_act.setChecked(is_bound_term)
+            if self._bound_launch_is_explicit:
+                menu.addAction(
+                    "↺ 取消固定綁定（改回跟隨清單 #1）",
+                    lambda p=proj_dir: self.unbind_launch_script_requested.emit(p),
+                )
+            menu.addSeparator()
+        menu.addAction(
+            "✎ 重新命名顯示名稱…",
+            lambda s=script: self._prompt_rename_script(s),
+        )
+        if script.label:
+            menu.addAction(
+                "↺ 還原預設名稱",
+                lambda sid=script.script_id: self.set_script_label(sid, None),
+            )
+        if script.prefer_terminal:
+            menu.addAction(
+                "▶ 改為強調內建執行 (▶ Run)",
+                lambda sid=script.script_id: self.set_script_prefer_terminal(sid, False),
+            )
+        else:
+            menu.addAction(
+                "↗ 改為強調外部終端機 (↗ Terminal)",
+                lambda sid=script.script_id: self.set_script_prefer_terminal(sid, True),
+            )
+        menu.addSeparator()
         if total_rows >= 2:
             up_act = menu.addAction(
                 "↑ 上移",
@@ -677,7 +1261,11 @@ class ScriptsEnvView(QWidget):
     def _on_add_custom_script_clicked(self) -> None:
         if self._project_dir is None:
             return
-        dlg = CustomScriptDialog(project_name=self._project_dir.name, parent=self)
+        dlg = CustomScriptDialog(
+            project_name=self._project_dir.name,
+            project_dir=self._project_dir,
+            parent=self,
+        )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.add_custom_script(dlg.result_script())
 
@@ -686,6 +1274,7 @@ class ScriptsEnvView(QWidget):
             return
         dlg = CustomScriptDialog(
             project_name=self._project_dir.name,
+            project_dir=self._project_dir,
             existing=self._custom_scripts[index],
             parent=self,
         )
@@ -714,6 +1303,8 @@ class ScriptsEnvView(QWidget):
             child = self._scripts_list_layout.takeAt(0)
             widget = child.widget() if child is not None else None
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
         self._scripts_empty.setVisible(len(self._scripts) == 0)
@@ -741,12 +1332,33 @@ class ScriptsEnvView(QWidget):
             info_col.setSpacing(2)
             top_line = QHBoxLayout()
             top_line.setSpacing(6)
-            name_lbl = QLabel(script.name)
+            name_lbl = QLabel(script.display_name)
             name_lbl.setObjectName("cardTitle")
+            name_lbl.setToolTip(f"原始腳本：{script.name}" if script.label else script.name)
             src_badge = QLabel(script.source)
             src_badge.setObjectName("badgeClean" if script.is_custom else "badgeStack")
             top_line.addWidget(name_lbl)
             top_line.addWidget(src_badge)
+            if self._bound_launch_script_id == script.script_id:
+                if self._bound_launch_is_explicit:
+                    badge_txt = (
+                        "↗ LAUNCH · 已綁定"
+                        if self._bound_launch_in_terminal
+                        else "▶ LAUNCH · 已綁定"
+                    )
+                    badge_tip = (
+                        "已固定綁定為右上角 LAUNCH 按鈕（不受排序影響；右鍵可改回跟隨清單 #1）"
+                    )
+                else:
+                    badge_txt = "▶ LAUNCH · #1"
+                    badge_tip = (
+                        "未固定綁定時，預設執行清單第 1 個腳本"
+                        "（將啟動程式拖曳到最上方即可切換，或右鍵固定綁定）"
+                    )
+                launch_badge = QLabel(badge_txt)
+                launch_badge.setObjectName("badgeLaunch")
+                launch_badge.setToolTip(badge_tip)
+                top_line.addWidget(launch_badge)
             top_line.addStretch(1)
 
             cmd_lbl = QLabel(script.command_display)
@@ -781,6 +1393,12 @@ class ScriptsEnvView(QWidget):
                 )
                 row_layout.addWidget(edit_btn)
                 row_layout.addWidget(del_btn)
+            else:
+                rename_btn = QPushButton("Rename")
+                rename_btn.setProperty("variant", "icon")
+                rename_btn.setToolTip("重新命名顯示名稱（僅存於本機設定，不修改專案檔案）")
+                rename_btn.clicked.connect(lambda _c=False, s=script: self._prompt_rename_script(s))
+                row_layout.addWidget(rename_btn)
 
             run_btn = QPushButton("▶ Run")
             if not script.prefer_terminal:
@@ -846,20 +1464,30 @@ class ScriptsEnvView(QWidget):
 
     # ==================== Script Execution (QProcess / Terminal) ====================
 
-    def run_command_inline(self, command: Sequence[str]) -> bool:
-        """Execute `command` inside the active project directory with live merged output."""
+    def run_command_inline(
+        self,
+        command: Sequence[str],
+        *,
+        display_command: str | None = None,
+    ) -> bool:
+        """Execute `command` inside the active project's isolated output console."""
         if self._project_dir is None or not self._project_dir.is_dir():
             return False
         args = [str(part) for part in command if str(part)]
         if not args:
             return False
-        if self.is_process_running:
-            self.status_message.emit("已有指令正在執行中，請先按 ⏹ Stop 中止。", "warning")
+        project_key = normalize_project_key(self._project_dir)
+        session = self._get_or_create_session(project_key)
+        if session.is_running:
+            self.status_message.emit(
+                f"此專案（{self._project_dir.name}）已有指令正在執行中，請先按 ⏹ Stop 中止。",
+                "warning",
+            )
             return False
 
         clean_env = build_clean_project_env(self._project_dir)
         clean_path = next((v for k, v in clean_env.items() if k.upper() == "PATH"), None)
-        program = shutil.which(args[0], path=clean_path) or shutil.which(args[0]) or args[0]
+        program = resolve_project_executable(self._project_dir, args[0], search_path=clean_path)
         proc = QProcess(self)
         proc.setWorkingDirectory(str(self._project_dir))
         qenv = QProcessEnvironment()
@@ -867,77 +1495,207 @@ class ScriptsEnvView(QWidget):
             qenv.insert(key, val)
         proc.setProcessEnvironment(qenv)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        proc.readyReadStandardOutput.connect(self._on_process_output)
-        proc.finished.connect(self._on_process_finished)
-        proc.errorOccurred.connect(self._on_process_error)
+        proc.started.connect(lambda s=session, p=proc: self._on_process_started(s, p))
+        proc.readyReadStandardOutput.connect(
+            lambda s=session, p=proc: self._on_process_output(s, p)
+        )
+        proc.finished.connect(
+            lambda code, status, s=session, p=proc: self._on_process_finished(s, p, code, status)
+        )
+        proc.errorOccurred.connect(lambda err, s=session, p=proc: self._on_process_error(s, p, err))
 
-        self._process = proc
-        self._process_start_ts = time.monotonic()
-        self._cmd_label.setText(" ".join(args))
-        self._exit_badge.setText("Running…")
-        self._exit_badge.setObjectName("badgeStack")
-        self._exit_badge.style().unpolish(self._exit_badge)
-        self._exit_badge.style().polish(self._exit_badge)
-        self._exit_badge.setVisible(True)
-        self.stop_btn.setEnabled(True)
+        shown_cmd = (display_command or "").strip() or " ".join(args)
+        session.project_name = self._project_display_name or self._project_dir.name
+        session.process = proc
+        session.process_start_ts = time.monotonic()
+        session.cmd_label_text = shown_cmd
+        session.exit_badge_text = "● Running…"
+        session.exit_badge_object_name = "badgeDirty"
+        session.exit_badge_visible = True
+        session.last_exit_code = None
+        session.utf8_decoder = _make_utf8_decoder()
 
-        self.console_viewer.clear()
-        self.console_viewer.appendPlainText(f"$ {' '.join(args)}\n")
+        self._clear_session_console(session)
+        self._append_session_plain(session, f"$ {shown_cmd}\n\n")
+        if session is self._active_session():
+            self._sync_console_header()
         proc.start(program, args[1:])
         return True
 
-    def stop_running_process(self) -> None:
-        if self._process is None:
+    def submit_console_input(self) -> bool:
+        """Run a typed command when idle, or send stdin to the running process."""
+        session = self._active_session()
+        if session is None:
+            return False
+        text = self.command_input.text()
+        self.command_input.clear()
+        if session.is_running and session.process is not None:
+            payload = (text + "\n").encode("utf-8")
+            session.process.write(payload)
+            if text:
+                append_ansi_spans(
+                    session.viewer,
+                    [AnsiSpan(text=f"> {text}\n", style=AnsiStyle(dim=True))],
+                    tokens=self._tokens,
+                )
+            cursor = session.viewer.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            session.viewer.setTextCursor(cursor)
+            session.viewer.ensureCursorVisible()
+            return True
+        if not text.strip():
+            return False
+        return self.run_raw_command_inline(text)
+
+    def run_raw_command_inline(self, raw: str) -> bool:
+        """Execute a raw command string typed in the console prompt bar."""
+        if self._project_dir is None or not self._project_dir.is_dir():
+            return False
+        clean = raw.strip()
+        if not clean:
+            return False
+        session = self._get_or_create_session(normalize_project_key(self._project_dir))
+        if not session.command_history or session.command_history[-1] != clean:
+            session.command_history.append(clean)
+        session.history_index = len(session.command_history)
+        if clean.lower() in ("clear", "cls"):
+            self._clear_session_console(session)
+            return True
+        clean_env = build_clean_project_env(self._project_dir)
+        clean_path = next((v for k, v in clean_env.items() if k.upper() == "PATH"), None)
+        resolved_cmd = _resolve_interactive_command(
+            clean,
+            self._project_dir,
+            search_path=clean_path,
+        )
+        if not resolved_cmd:
+            return False
+        return self.run_command_inline(resolved_cmd, display_command=clean)
+
+    def _navigate_console_history(self, delta: int) -> None:
+        session = self._active_session()
+        if session is None or not session.command_history:
             return
-        if self._process.state() != QProcess.ProcessState.NotRunning:
-            self.console_viewer.appendPlainText("\n[gitit] 正在中止執行中的行程…")
-            self._process.terminate()
-            if not self._process.waitForFinished(1200):
-                self._process.kill()
-                self._process.waitForFinished(1000)
+        new_idx = max(0, min(len(session.command_history), session.history_index + delta))
+        session.history_index = new_idx
+        if new_idx >= len(session.command_history):
+            self.command_input.clear()
+        else:
+            self.command_input.setText(session.command_history[new_idx])
+
+    def _stop_session_process(self, session: _ProjectConsoleSession) -> None:
+        proc = session.process
+        if proc is None:
+            return
+        if proc.state() != QProcess.ProcessState.NotRunning:
+            self._append_session_plain(session, "\n[gitit] 正在中止執行中的行程…\n")
+            proc.terminate()
+            if not proc.waitForFinished(1200):
+                proc.kill()
+                proc.waitForFinished(1000)
+
+    def stop_running_process(self) -> None:
+        session = self._active_session()
+        if session is not None:
+            self._stop_session_process(session)
 
     def shutdown(self) -> None:
-        self.stop_running_process()
+        for session in list(self._sessions.values()):
+            self._stop_session_process(session)
         self._runner.wait_for_done(1500)
 
     def _emit_run_in_terminal(self, command: list[str]) -> None:
         if self._project_dir is not None:
             self.run_in_terminal_requested.emit(self._project_dir, command)
 
-    def _on_process_output(self) -> None:
-        if self._process is None:
+    def _on_process_started(self, session: _ProjectConsoleSession, proc: QProcess) -> None:
+        if session.process is not proc:
             return
-        raw = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
-        if raw:
-            cursor = self.console_viewer.textCursor()
-            cursor.movePosition(cursor.MoveOperation.End)
-            cursor.insertText(raw)
-            self.console_viewer.setTextCursor(cursor)
-            self.console_viewer.ensureCursorVisible()
+        if session is self._active_session():
+            self._sync_console_header()
+        self.inline_process_state_changed.emit(session.project_key, True, int(proc.processId()))
 
-    def _on_process_finished(self, exit_code: int, _status: QProcess.ExitStatus) -> None:
-        elapsed = time.monotonic() - self._process_start_ts
-        self.stop_btn.setEnabled(False)
-        self._exit_badge.setText(f"Exit {exit_code} · {elapsed:.1f}s")
-        self._exit_badge.setObjectName("badgeClean" if exit_code == 0 else "badgeDirty")
-        self._exit_badge.style().unpolish(self._exit_badge)
-        self._exit_badge.style().polish(self._exit_badge)
-        self._exit_badge.setVisible(True)
-        if self._process is not None:
-            self._process.deleteLater()
-            self._process = None
+    def _on_process_output(self, session: _ProjectConsoleSession, proc: QProcess) -> None:
+        if session.process is not proc:
+            return
+        raw_bytes = bytes(proc.readAllStandardOutput())
+        if raw_bytes:
+            text = session.utf8_decoder.decode(raw_bytes, final=False)
+            self._append_session_ansi(session, text)
 
-    def _on_process_error(self, error: QProcess.ProcessError) -> None:
+    def _on_process_finished(
+        self,
+        session: _ProjectConsoleSession,
+        proc: QProcess,
+        exit_code: int,
+        _status: QProcess.ExitStatus,
+    ) -> None:
+        if session.process is not proc:
+            proc.deleteLater()
+            return
+        raw_bytes = bytes(proc.readAllStandardOutput())
+        if raw_bytes:
+            text = session.utf8_decoder.decode(raw_bytes, final=False)
+            self._append_session_ansi(session, text)
+        self._flush_session_streams(session)
+        elapsed = time.monotonic() - session.process_start_ts
+        session.last_exit_code = exit_code
+        if exit_code == 0:
+            session.exit_badge_text = f"✓ Exit 0 · {elapsed:.1f}s"
+            session.exit_badge_object_name = "badgeClean"
+            footer_spans = [
+                AnsiSpan(
+                    text=f"\n✓ 完成 (Exit 0 · {elapsed:.1f}s)",
+                    style=AnsiStyle(fg=self._tokens.status_success, bold=True),
+                ),
+                AnsiSpan(
+                    text=" — 可於下方輸入下一個指令\n",
+                    style=AnsiStyle(dim=True),
+                ),
+            ]
+        else:
+            session.exit_badge_text = f"✕ Exit {exit_code} · {elapsed:.1f}s"
+            session.exit_badge_object_name = "badgeDirty"
+            footer_spans = [
+                AnsiSpan(
+                    text=f"\n✕ 已結束 (Exit {exit_code} · {elapsed:.1f}s)\n",
+                    style=AnsiStyle(fg=self._tokens.status_danger, bold=True),
+                ),
+            ]
+        append_ansi_spans(session.viewer, footer_spans, tokens=self._tokens)
+        cursor = session.viewer.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        session.viewer.setTextCursor(cursor)
+        session.viewer.ensureCursorVisible()
+        session.exit_badge_visible = True
+        session.process = None
+        proc.deleteLater()
+        if session is self._active_session():
+            self._sync_console_header()
+        self.inline_process_state_changed.emit(session.project_key, False, 0)
+
+    def _on_process_error(
+        self,
+        session: _ProjectConsoleSession,
+        proc: QProcess,
+        error: QProcess.ProcessError,
+    ) -> None:
+        if session.process is not proc:
+            return
         if error == QProcess.ProcessError.FailedToStart:
-            self.console_viewer.appendPlainText(
-                "\n[gitit] 無法啟動指令，請確認執行檔已安裝且在 PATH 中。"
+            self._append_session_plain(
+                session,
+                "\n[gitit] 無法啟動指令，請確認執行檔已安裝且在 PATH 中。\n",
             )
-            self.stop_btn.setEnabled(False)
-            self._exit_badge.setText("Failed")
-            self._exit_badge.setObjectName("badgeDirty")
-            self._exit_badge.style().unpolish(self._exit_badge)
-            self._exit_badge.style().polish(self._exit_badge)
-            self._exit_badge.setVisible(True)
+            session.last_exit_code = -1
+            session.exit_badge_text = "Failed"
+            session.exit_badge_object_name = "badgeDirty"
+            session.exit_badge_visible = True
+            session.process = None
+            proc.deleteLater()
+            if session is self._active_session():
+                self._sync_console_header()
+            self.inline_process_state_changed.emit(session.project_key, False, 0)
 
     # ==================== Python / uv Actions (Async + Safety Confirmations) ====================
 
@@ -945,10 +1703,14 @@ class ScriptsEnvView(QWidget):
         if self._project_dir is None or self._uv_busy:
             return
         project_dir = self._project_dir
+        project_key = normalize_project_key(project_dir)
+        session = self._get_or_create_session(project_key)
         self._uv_busy = True
         self._set_uv_controls_enabled(False)
-        self._cmd_label.setText(label)
-        self.console_viewer.appendPlainText(f"\n$ {label}")
+        session.cmd_label_text = label
+        self._append_session_plain(session, f"\n$ {label}\n")
+        if session is self._active_session():
+            self._cmd_label.setText(label)
 
         def _worker() -> str:
             return fn(self._uv_factory(project_dir))
@@ -956,14 +1718,19 @@ class ScriptsEnvView(QWidget):
         def _on_ok(out: str) -> None:
             self._uv_busy = False
             if out:
-                self.console_viewer.appendPlainText(out)
+                session.ansi_parser.reset()
+                self._append_session_ansi(session, out if out.endswith("\n") else f"{out}\n")
+                session.ansi_parser.flush()
             self.status_message.emit(f"{label} 完成。", "success")
-            self.refresh_project()
+            if self._active_project_key == project_key:
+                self.refresh_project()
+            else:
+                self._set_uv_controls_enabled(True)
 
         def _on_err(exc: Exception) -> None:
             self._uv_busy = False
             self._set_uv_controls_enabled(True)
-            self.console_viewer.appendPlainText(f"[ERROR] {exc}")
+            self._append_session_plain(session, f"[ERROR] {exc}\n")
             self.status_message.emit(f"{label} 失敗：{exc}", "error")
 
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
