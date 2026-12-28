@@ -178,7 +178,7 @@ class _OpenProjectRow(QFrame):
         m_idx = self.mode_combo.findData(initial_mode)
         if m_idx >= 0:
             self.mode_combo.setCurrentIndex(m_idx)
-        self.mode_combo.currentIndexChanged.connect(lambda _i: self.changed.emit())
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         top.addWidget(self.mode_combo)
         outer.addLayout(top)
 
@@ -192,25 +192,38 @@ class _OpenProjectRow(QFrame):
         self._steps: list[RoutineScriptStep] = (
             list(existing.launch_scripts) if existing is not None else []
         )
+        self._has_legacy_cmd = bool(
+            existing is not None and existing.launch_command and not self._steps
+        )
 
         self._detail_wrap = QWidget()
         detail_col = QVBoxLayout(self._detail_wrap)
         detail_col.setContentsMargins(22, 0, 0, 0)
         detail_col.setSpacing(6)
 
-        picker_row = QHBoxLayout()
+        self._picker_host = QWidget()
+        picker_row = QHBoxLayout(self._picker_host)
+        picker_row.setContentsMargins(0, 0, 0, 0)
         picker_row.setSpacing(6)
         self.script_picker = QComboBox()
         self.script_picker.setMinimumWidth(220)
         for sc in self._scripts:
             self.script_picker.addItem(f"{sc.display_name}  ({sc.command_display})", sc.script_id)
         self.add_step_btn = QPushButton("+ 加入步驟")
+        self.add_step_btn.setProperty("variant", "primary")
         self.add_step_btn.setEnabled(len(self._scripts) > 0)
         self.add_step_btn.clicked.connect(self._on_add_selected_script)
         picker_row.addWidget(QLabel("專案腳本："))
         picker_row.addWidget(self.script_picker, 1)
         picker_row.addWidget(self.add_step_btn)
-        detail_col.addLayout(picker_row)
+        detail_col.addWidget(self._picker_host)
+
+        self._empty_steps_hint = QLabel(
+            "尚未加入步驟 — 從上方選取腳本後按「+ 加入步驟」（未加入時執行將使用專案第 1 個腳本）"
+        )
+        self._empty_steps_hint.setObjectName("mutedText")
+        self._empty_steps_hint.setWordWrap(True)
+        detail_col.addWidget(self._empty_steps_hint)
 
         self._steps_host = QWidget()
         self._steps_layout = QVBoxLayout(self._steps_host)
@@ -218,10 +231,10 @@ class _OpenProjectRow(QFrame):
         self._steps_layout.setSpacing(4)
         detail_col.addWidget(self._steps_host)
 
-        self._fallback_row = QWidget()
-        detail = QHBoxLayout(self._fallback_row)
-        detail.setContentsMargins(0, 0, 0, 0)
-        detail.setSpacing(8)
+        self._custom_cmd_row = QWidget()
+        cmd_layout = QHBoxLayout(self._custom_cmd_row)
+        cmd_layout.setContentsMargins(0, 0, 0, 0)
+        cmd_layout.setSpacing(8)
 
         self.cmd_combo = QComboBox()
         self.cmd_combo.setEditable(True)
@@ -237,17 +250,21 @@ class _OpenProjectRow(QFrame):
         line_edit = self.cmd_combo.lineEdit()
         if line_edit is not None:
             line_edit.setPlaceholderText("啟動指令（留空則自動使用專案首個腳本）")
+        cmd_layout.addWidget(QLabel("指令："))
+        cmd_layout.addWidget(self.cmd_combo, 1)
+        detail_col.addWidget(self._custom_cmd_row)
+
+        self._alive_row = QWidget()
+        alive_layout = QHBoxLayout(self._alive_row)
+        alive_layout.setContentsMargins(0, 0, 0, 0)
+        alive_layout.setSpacing(8)
 
         self.alive_edit = QLineEdit(existing.alive_match if existing is not None else "")
         derived = derive_alive_signature(parse_command_args(self.cmd_combo.currentText()))
         self.alive_edit.setPlaceholderText(f"Alive 特徵（預設：{derived or entry.name}）")
-        self.alive_edit.setMaximumWidth(200)
-
-        detail.addWidget(QLabel("指令："))
-        detail.addWidget(self.cmd_combo, 1)
-        detail.addWidget(QLabel("Alive："))
-        detail.addWidget(self.alive_edit)
-        detail_col.addWidget(self._fallback_row)
+        alive_layout.addWidget(QLabel("Alive 偵測特徵："))
+        alive_layout.addWidget(self.alive_edit, 1)
+        detail_col.addWidget(self._alive_row)
         outer.addWidget(self._detail_wrap)
 
         self._render_steps()
@@ -334,9 +351,7 @@ class _OpenProjectRow(QFrame):
 
     def _render_steps(self) -> None:
         _clear_layout_widgets(self._steps_layout)
-        has_steps = len(self._steps) > 0
-        self._steps_host.setVisible(has_steps)
-        self._fallback_row.setVisible(not has_steps)
+        self._sync_detail_visibility()
         for idx, step in enumerate(self._steps):
             chip = QFrame()
             chip.setObjectName("previewBox")
@@ -385,6 +400,23 @@ class _OpenProjectRow(QFrame):
             h.addWidget(rm_btn)
             self._steps_layout.addWidget(chip)
 
+    def _on_mode_changed(self, _idx: int) -> None:
+        self._sync_detail_visibility()
+        self.changed.emit()
+
+    def _sync_detail_visibility(self) -> None:
+        has_scripts = len(self._scripts) > 0
+        has_steps = len(self._steps) > 0
+        self._picker_host.setVisible(has_scripts)
+        self._steps_host.setVisible(has_steps)
+        self._empty_steps_hint.setVisible(
+            has_scripts and not has_steps and not self._has_legacy_cmd
+        )
+        self._custom_cmd_row.setVisible(
+            (not has_steps) and (not has_scripts or self._has_legacy_cmd)
+        )
+        self._alive_row.setVisible(self.selected_launch_mode == "dock")
+
     def _on_toggled(self, _checked: bool) -> None:
         self._sync_enabled()
         self.changed.emit()
@@ -393,6 +425,7 @@ class _OpenProjectRow(QFrame):
         on = self.open_check.isChecked()
         self.mode_combo.setEnabled(on)
         self._detail_wrap.setVisible(on)
+        self._sync_detail_visibility()
 
 
 class _IncludeRoutineRow(QFrame):

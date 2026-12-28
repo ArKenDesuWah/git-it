@@ -247,12 +247,27 @@ def test_routine_script_steps_live_output_sequential_and_drift_alerts(
     dlg = RoutineEditorDialog(cfg, scan.projects)
     qtbot.addWidget(dlg)
     dlg.create_routine("Dual Dev")
+    row_one = dlg._open_row_map[k_one]
+    assert row_one.add_step_btn.property("variant") == "primary"
+    assert row_one._picker_host.isHidden() is False
+    assert row_one._empty_steps_hint.isHidden() is False
+    assert row_one._custom_cmd_row.isHidden() is True
+    assert row_one._alive_row.isHidden() is True
+
+    # Switching to dock mode reveals Alive row; returning to live_output hides it
+    row_one.set_launch_mode("dock")
+    assert row_one._alive_row.isHidden() is False
+    row_one.set_launch_mode("live_output")
+    assert row_one._alive_row.isHidden() is True
+
     assert dlg.set_project_open(
         k_one,
         True,
         launch_mode="live_output",
         script_ids=["custom:build", "custom:dev"],
     )
+    assert row_one._empty_steps_hint.isHidden() is True
+    assert row_one._steps_host.isHidden() is False
     assert dlg.set_project_open(
         k_two,
         True,
