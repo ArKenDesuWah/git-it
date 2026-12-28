@@ -49,6 +49,23 @@ def run_self_test_checks() -> list[SelfTestCheck]:
         checks.append(SelfTestCheck("theme_qss", False, str(exc)))
 
     try:
+        from gitit.desktop.app_icon import get_app_icon_ico_path
+
+        ico_path = get_app_icon_ico_path()
+        data = ico_path.read_bytes() if ico_path.is_file() else b""
+        if len(data) < 22 or data[:4] != b"\x00\x00\x01\x00":
+            raise RuntimeError(f"Invalid or missing bundled icon asset: {ico_path}")
+        checks.append(
+            SelfTestCheck(
+                "app_icon_asset",
+                True,
+                f"Bundled multi-size ICO ready ({ico_path.name}, {len(data)} bytes)",
+            )
+        )
+    except Exception as exc:
+        checks.append(SelfTestCheck("app_icon_asset", False, str(exc)))
+
+    try:
         from PySide6 import QtCore, QtNetwork, QtWidgets
 
         checks.append(

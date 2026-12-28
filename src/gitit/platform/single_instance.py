@@ -12,7 +12,9 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 _PIPE_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
-ALLOWED_IPC_COMMANDS = frozenset({"focus", "open_project", "apply_theme"})
+ALLOWED_IPC_COMMANDS = frozenset(
+    {"focus", "open_project", "apply_theme", "run_routine", "sync_routine"}
+)
 
 
 def default_pipe_name(prefix: str = "gitit") -> str:

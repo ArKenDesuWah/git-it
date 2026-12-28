@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,11 @@ def add_desktop_arguments(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help="啟動時套用指定本機 Theme Pack 目錄（含 theme.json）",
+    )
+    parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="以系統匣常駐模式啟動（背景待命，不立即彈出主視窗）",
     )
     parser.add_argument(
         "--self-test",
@@ -60,16 +66,46 @@ def _build_handoff_commands(
     return commands
 
 
+def _configure_desktop_multimedia_logging(
+    env: MutableMapping[str, str] | None = None,
+    *,
+    apply_ffmpeg_level: bool = True,
+) -> bool:
+    """Silence benign Qt Multimedia FFmpeg startup and encoder-probe logs by default.
+
+    Respects `QT_FFMPEG_DEBUG` when explicitly enabled and preserves existing
+    `QT_LOGGING_RULES` entries.
+    """
+    target_env = os.environ if env is None else env
+    debug_flag = target_env.get("QT_FFMPEG_DEBUG", "").strip().lower()
+    if debug_flag and debug_flag not in ("0", "false", "no", "off"):
+        return False
+
+    existing = target_env.get("QT_LOGGING_RULES", "").strip()
+    if "qt.multimedia.ffmpeg" not in existing.lower():
+        rule = "qt.multimedia.ffmpeg*=false"
+        target_env["QT_LOGGING_RULES"] = f"{existing};{rule}" if existing else rule
+
+    if apply_ffmpeg_level:
+        from gitit.platform.app_identity import set_bundled_ffmpeg_log_level
+
+        set_bundled_ffmpeg_log_level()
+    return True
+
+
 def run_desktop_options(
     *,
     project: Path | None = None,
     theme_pack: Path | None = None,
     self_test: str | None = None,
+    start_in_tray: bool = False,
 ) -> int:
     """Execute desktop app directly from already-parsed CLI options."""
     if self_test is not None:
         report = Path(self_test) if self_test else None
         return run_self_test(report)
+
+    _configure_desktop_multimedia_logging()
 
     from PySide6.QtWidgets import QApplication
 
@@ -95,10 +131,12 @@ def run_desktop_options(
     window = DevManagerWindow(
         initial_project=project,
         initial_theme_pack=theme_pack,
+        start_in_tray=start_in_tray,
     )
     # Register synchronous handler so rejected commands return `err:rejected\n` instead of `ok\n`
     ipc.set_handler(window.handle_ipc_command)
-    window.show()
+    if not (start_in_tray and window.is_tray_mode_active):
+        window.show()
 
     try:
         return int(app.exec()) if owns_app else 0
@@ -114,6 +152,7 @@ def run_desktop_app(argv: Sequence[str] | None = None) -> int:
         project=args.project,
         theme_pack=args.theme_pack,
         self_test=args.self_test,
+        start_in_tray=bool(args.tray),
     )
 
 
