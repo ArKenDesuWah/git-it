@@ -435,7 +435,7 @@ class CustomScriptDialog(QDialog):
         cmd_row.addWidget(self.browse_exe_btn)
 
         self.prefer_terminal_check = QCheckBox("預設強調使用外部終端機開啟 (↗ Terminal)")
-        self.prefer_terminal_check.setChecked(existing.prefer_terminal if existing else True)
+        self.prefer_terminal_check.setChecked(existing.prefer_terminal if existing else False)
 
         form.addRow("指令名稱：", self.name_input)
         form.addRow("完整指令：", cmd_row)

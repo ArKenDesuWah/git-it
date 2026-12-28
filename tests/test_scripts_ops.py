@@ -50,10 +50,22 @@ build = ["uv", "build"]
     found = {s.name: s for s in discover_project_scripts(tmp_path)}
 
     assert found["dev"].command == ("uv", "run", "python", "-m", "demo", "--dev")
-    assert found["dev"].prefer_terminal is True
+    assert found["dev"].prefer_terminal is False
     assert found["build"].command == ("uv", "build")
     assert found["demo-cli"].command == ("uv", "run", "demo-cli")
+    assert found["demo-cli"].prefer_terminal is False
     assert found["demo-app"].command == ("uv", "run", "demo-app")
+    assert found["demo-app"].prefer_terminal is False
+
+    # Explicit per-script override can still highlight ↗ Terminal
+    overridden = {
+        s.name: s
+        for s in discover_project_scripts(
+            tmp_path,
+            script_prefer_terminal={found["dev"].script_id: True},
+        )
+    }
+    assert overridden["dev"].prefer_terminal is True
     assert found["test"].command == ("uv", "run", "pytest", "-v")
     assert found["lint"].command == ("uv", "run", "ruff", "check", ".")
     assert found["format-check"].command == ("uv", "run", "ruff", "format", "--check", ".")
@@ -76,7 +88,7 @@ def test_discover_package_json_respects_pnpm_and_npm_lockfiles(tmp_path: Path) -
     )
     npm_scripts = {s.name: s for s in discover_project_scripts(npm_proj)}
     assert npm_scripts["dev"].command == ("npm", "run", "dev")
-    assert npm_scripts["dev"].prefer_terminal is True
+    assert npm_scripts["dev"].prefer_terminal is False
     assert npm_scripts["build"].command == ("npm", "run", "build")
     assert npm_scripts["build"].prefer_terminal is False
 

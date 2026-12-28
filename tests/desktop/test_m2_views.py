@@ -191,7 +191,7 @@ def test_custom_scripts_crud_extra_args_and_persistence(
     assert parsed == CustomScriptDef(
         name="dev",
         command=("uv", "run", "scribe", "--dev"),
-        prefer_terminal=True,
+        prefer_terminal=False,
     )
 
     cfg_path = tmp_path / "workspace.json"

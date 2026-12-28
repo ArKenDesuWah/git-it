@@ -196,7 +196,7 @@ def _discover_pyproject_scripts(project_dir: Path) -> list[ProjectScript]:
                 source="tool.gitit",
                 command=cmd,
                 description="自訂 [tool.gitit.scripts]",
-                prefer_terminal=clean_name.lower() in ("dev", "serve", "watch", "preview"),
+                prefer_terminal=False,
                 source_file=pyproject,
             )
         )
@@ -218,7 +218,7 @@ def _discover_pyproject_scripts(project_dir: Path) -> list[ProjectScript]:
                     source=label,
                     command=("uv", "run", clean_name),
                     description=str(target),
-                    prefer_terminal=(sec_key == "scripts"),
+                    prefer_terminal=False,
                     source_file=pyproject,
                 )
             )
@@ -310,14 +310,13 @@ def _discover_package_json_scripts(project_dir: Path) -> list[ProjectScript]:
         if not clean_name:
             continue
         cmd = (runner, "run", clean_name) if runner != "yarn" else ("yarn", clean_name)
-        lower = clean_name.lower()
         found.append(
             ProjectScript(
                 name=clean_name,
                 source=runner,
                 command=cmd,
                 description=str(body).strip(),
-                prefer_terminal=any(k in lower for k in ("dev", "watch", "preview", "serve")),
+                prefer_terminal=False,
                 source_file=pkg_path,
             )
         )
