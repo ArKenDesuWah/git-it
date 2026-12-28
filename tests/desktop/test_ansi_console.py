@@ -345,3 +345,89 @@ def test_smart_console_decoder_handles_utf8_and_cp950_cmd_errors() -> None:
     assert "✓ build start\n" in out_mixed
     assert cp950_err in out_mixed
     assert "\ufffd" not in out_mixed
+
+
+def test_stop_and_shutdown_terminate_child_process_tree_and_free_port(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    import re
+    import socket
+
+    child_code = (
+        "import socket, time; "
+        "s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(1); "
+        "print(f'PORT:{s.getsockname()[1]}', flush=True); "
+        "time.sleep(60)"
+    )
+    parent_code = (
+        f"import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        "p.wait()"
+    )
+
+    view = ScriptsEnvView(tokens=TWILIGHT_FORGE)
+    qtbot.addWidget(view)
+    view.set_project(tmp_path)
+    assert view.run_command_inline([sys.executable, "-c", parent_code]) is True
+    qtbot.waitUntil(
+        lambda: re.search(r"PORT:(\d+)", view.console_viewer.toPlainText()) is not None,
+        timeout=5000,
+    )
+    match = re.search(r"PORT:(\d+)", view.console_viewer.toPlainText())
+    assert match is not None
+    port = int(match.group(1))
+
+    # Child listener is reachable while parent process tree is running
+    with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+        pass
+
+    # Stopping kills parent AND descendant child, releasing the TCP port immediately
+    view.stop_running_process()
+    assert view.is_process_running is False
+
+    def _port_closed() -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                return False
+        except OSError:
+            return True
+
+    qtbot.waitUntil(_port_closed, timeout=3000)
+    view.shutdown()
+
+
+def test_live_output_auto_detects_ansi_dev_url_and_clears(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    opened_urls: list[str] = []
+    view = ScriptsEnvView(
+        tokens=TWILIGHT_FORGE,
+        url_opener=opened_urls.append,
+    )
+    qtbot.addWidget(view)
+    view.set_project(tmp_path)
+    assert view.open_url_btn.isHidden() is True
+    assert view.detected_urls == ()
+
+    vite_code = (
+        "import sys; "
+        "sys.stdout.write('\\x1b[32m➜\\x1b[39m  \\x1b[1mLocal\\x1b[22m:   "
+        "\\x1b[36mhttp://localhost:\\x1b[1m4176\\x1b[22m/\\x1b[39m\\n'); "
+        "sys.stdout.flush()"
+    )
+    assert view.run_command_inline([sys.executable, "-c", vite_code]) is True
+    qtbot.waitUntil(lambda: len(view.detected_urls) == 1, timeout=5000)
+    qtbot.waitUntil(lambda: not view.is_process_running, timeout=5000)
+
+    assert view.detected_urls == (("http://localhost:4176/", 4176),)
+    assert view.open_url_btn.isHidden() is False
+    assert view.open_url_btn.text() == "🌐 :4176"
+
+    view.open_url_btn.click()
+    assert opened_urls == ["http://localhost:4176/"]
+
+    view._clear_console()
+    assert view.detected_urls == ()
+    assert view.open_url_btn.isHidden() is True
+    view.shutdown()

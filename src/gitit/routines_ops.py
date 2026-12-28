@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -58,6 +59,68 @@ _GENERIC_LAUNCHERS = frozenset(
     }
 )
 _PIDS_SCHEMA_VERSION = 1
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_LOCAL_DEV_URL_RE = re.compile(
+    r"(https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})(?:/[^\s\"'<>()\[\]]*)?)",
+    re.IGNORECASE,
+)
+
+DEV_SERVER_PROCESS_NAMES = frozenset(
+    {
+        "node",
+        "node.exe",
+        "npm",
+        "npm.cmd",
+        "npx",
+        "npx.cmd",
+        "vite",
+        "vite.exe",
+        "esbuild",
+        "esbuild.exe",
+        "bun",
+        "bun.exe",
+        "deno",
+        "deno.exe",
+        "python",
+        "python.exe",
+        "python3",
+        "python3.exe",
+        "pythonw",
+        "pythonw.exe",
+        "uvicorn",
+        "uvicorn.exe",
+        "gunicorn",
+        "go",
+        "go.exe",
+        "air",
+        "air.exe",
+        "cargo",
+        "cargo.exe",
+        "java",
+        "java.exe",
+        "dotnet",
+        "dotnet.exe",
+        "ruby",
+        "ruby.exe",
+        "php",
+        "php.exe",
+        "caddy",
+        "caddy.exe",
+    }
+)
+
+
+@dataclass(frozen=True)
+class DevPortEntry:
+    """A listening local developer server port owned by a known dev runtime process."""
+
+    port: int
+    pid: int
+    process_name: str
+    address: str
+    url: str
+    command_line: str = ""
 
 
 @dataclass(frozen=True)
@@ -550,6 +613,37 @@ def spawn_detached_project_command(
     return True, pid if isinstance(pid, int) else None, None
 
 
+def terminate_process_tree(
+    pid: int,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    platform: str | None = None,
+) -> bool:
+    """Terminate `pid` and all descendant child processes (e.g. `cmd -> npx -> node`)."""
+    if pid <= 0:
+        return False
+    plat = platform or sys.platform
+    try:
+        if plat == "win32":
+            runner(
+                ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+                **subprocess_no_window_kwargs(),
+            )
+            return True
+        try:
+            os.killpg(os.getpgid(int(pid)), signal.SIGTERM)
+        except OSError:
+            os.kill(int(pid), signal.SIGTERM)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def stop_tracked_project(
     project_key: str,
     *,
@@ -563,25 +657,209 @@ def stop_tracked_project(
     if rec is None:
         return False, "此程序非由 gitit 追蹤啟動，無法自動停止。"
 
-    try:
-        if sys.platform == "win32":
-            runner(
-                ["taskkill", "/PID", str(rec.pid), "/T", "/F"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5,
-                **subprocess_no_window_kwargs(),
-            )
-        else:
-            os.kill(rec.pid, signal.SIGTERM)
-    except OSError:
-        pass
+    terminate_process_tree(rec.pid, runner=runner)
 
     records.pop(key, None)
     with contextlib.suppress(OSError):
         save_tracked_pids(records, pids_path)
     return True, f"已停止並移除追蹤程序（PID {rec.pid}）。"
+
+
+def extract_local_dev_urls(text: str) -> list[tuple[str, int]]:
+    """Extract deduplicated local dev-server `(url, port)` pairs from ANSI or plain text."""
+    if not text:
+        return []
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    results: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for match in _LOCAL_DEV_URL_RE.finditer(cleaned):
+        raw_url = match.group(1).rstrip(".,;)")
+        try:
+            port = int(match.group(2))
+        except ValueError:
+            continue
+        if not (1 <= port <= 65535):
+            continue
+        normalized = re.sub(
+            r"^(https?://)(?:0\.0\.0\.0|\[::1\])(?=:)",
+            r"\1localhost",
+            raw_url,
+            flags=re.IGNORECASE,
+        )
+        item = (normalized, port)
+        if item not in seen:
+            seen.add(item)
+            results.append(item)
+    return results
+
+
+def _split_host_port(endpoint: str) -> tuple[str, int] | None:
+    if ":" not in endpoint:
+        return None
+    host, port_str = endpoint.rsplit(":", 1)
+    host = host.strip().strip("[]")
+    try:
+        port = int(port_str)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+def parse_netstat_listening_ports(output: str) -> list[tuple[str, int, int]]:
+    """Parse Windows `netstat -ano -p tcp/tcpv6` output into `(address, port, pid)` tuples."""
+    parsed: list[tuple[str, int, int]] = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+            continue
+        addr_port = _split_host_port(parts[1])
+        if addr_port is None:
+            continue
+        try:
+            pid = int(parts[4])
+        except ValueError:
+            continue
+        if pid <= 0:
+            continue
+        parsed.append((addr_port[0], addr_port[1], pid))
+    return parsed
+
+
+def parse_lsof_listening_ports(output: str) -> list[tuple[str, int, int]]:
+    """Parse POSIX `lsof -nP -iTCP -sTCP:LISTEN` output into `(address, port, pid)` tuples."""
+    parsed: list[tuple[str, int, int]] = []
+    for line in output.splitlines():
+        if "(LISTEN)" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        if pid <= 0:
+            continue
+        try:
+            listen_idx = parts.index("(LISTEN)")
+        except ValueError:
+            continue
+        if listen_idx < 1:
+            continue
+        addr_port = _split_host_port(parts[listen_idx - 1])
+        if addr_port is None:
+            continue
+        parsed.append((addr_port[0], addr_port[1], pid))
+    return parsed
+
+
+def list_dev_listening_ports(
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    process_snapshot: Sequence[RunningProcessInfo] | None = None,
+    platform: str | None = None,
+    self_pid: int | None = None,
+) -> list[DevPortEntry]:
+    """List listening local TCP ports owned strictly by known developer runtime processes."""
+    plat = platform or sys.platform
+    excluded_pid = os.getpid() if self_pid is None else int(self_pid)
+    raw_listeners: list[tuple[str, int, int]] = []
+    if plat == "win32":
+        for proto in ("tcp", "tcpv6"):
+            try:
+                res = runner(
+                    ["netstat", "-ano", "-p", proto],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=4,
+                    check=False,
+                    **subprocess_no_window_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode == 0 and res.stdout:
+                raw_listeners.extend(parse_netstat_listening_ports(res.stdout))
+    else:
+        try:
+            res = runner(
+                ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=4,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                raw_listeners.extend(parse_lsof_listening_ports(res.stdout))
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not raw_listeners:
+        return []
+
+    procs = (
+        tuple(process_snapshot)
+        if process_snapshot is not None
+        else snapshot_running_processes(runner=runner, platform=plat)
+    )
+    proc_map = {proc.pid: proc for proc in procs}
+
+    entries: list[DevPortEntry] = []
+    seen_keys: set[tuple[int, int]] = set()
+    for address, port, pid in raw_listeners:
+        if pid <= 0 or pid == excluded_pid:
+            continue
+        proc = proc_map.get(pid)
+        if proc is None:
+            continue
+        name_lower = proc.name.lower()
+        stem_lower = Path(proc.name).stem.lower()
+        if (
+            name_lower not in DEV_SERVER_PROCESS_NAMES
+            and stem_lower not in DEV_SERVER_PROCESS_NAMES
+        ):
+            continue
+        dedupe_key = (port, pid)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+        entries.append(
+            DevPortEntry(
+                port=port,
+                pid=pid,
+                process_name=proc.name,
+                address=address,
+                url=f"http://localhost:{port}/",
+                command_line=proc.command_line,
+            )
+        )
+    entries.sort(key=lambda item: (item.port, item.pid))
+    return entries
+
+
+def release_dev_port(
+    pid: int,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    platform: str | None = None,
+    self_pid: int | None = None,
+) -> tuple[bool, str]:
+    """Safely terminate a developer server process tree by PID (refuses `gitit` itself)."""
+    excluded_pid = os.getpid() if self_pid is None else int(self_pid)
+    target_pid = int(pid)
+    if target_pid <= 0:
+        return False, "無效的 PID。"
+    if target_pid == excluded_pid:
+        return False, "基於安全考量，拒絕中止 gitit 自身程序。"
+    ok = terminate_process_tree(target_pid, runner=runner, platform=platform)
+    if ok:
+        return True, f"已釋放 PID {target_pid} 行程樹。"
+    return False, f"無法中止 PID {target_pid}。"
 
 
 def resolve_routine_items(

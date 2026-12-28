@@ -11,12 +11,18 @@ from gitit.cli import build_parser
 from gitit.git_ops import GitClient, PullResult
 from gitit.routines_cli import run_routine_cli
 from gitit.routines_ops import (
+    DevPortEntry,
     RunningProcessInfo,
     TrackedProcessRecord,
     check_all_projects_alive,
     check_project_alive,
     derive_alive_signature,
+    extract_local_dev_urls,
+    list_dev_listening_ports,
     load_tracked_pids,
+    parse_lsof_listening_ports,
+    parse_netstat_listening_ports,
+    release_dev_port,
     resolve_routine_items,
     run_routine,
     save_tracked_pids,
@@ -390,3 +396,101 @@ def test_routine_composition_roundtrip_cycle_guard_and_pruning(tmp_path: Path) -
     )
     cyc_cfg = WorkspaceConfig(routines=(cyc_a, cyc_b))
     assert summarize_routine_counts(cyc_a, cyc_cfg) == (1, 1)
+
+
+def test_extract_local_dev_urls_strips_ansi_and_normalizes_hosts() -> None:
+    sample = (
+        "  \x1b[32m➜\x1b[39m  \x1b[1mLocal\x1b[22m:   "
+        "\x1b[36mhttp://localhost:\x1b[1m4174\x1b[22m/\x1b[39m\n"
+        "  listening on http://0.0.0.0:5173/app, and http://[::1]:8000.\n"
+        "  duplicate http://localhost:4174/\n"
+        "  invalid http://localhost:99999/ and external https://example.com:8443/\n"
+    )
+    assert extract_local_dev_urls(sample) == [
+        ("http://localhost:4174/", 4174),
+        ("http://localhost:5173/app", 5173),
+        ("http://localhost:8000", 8000),
+    ]
+
+
+def test_parse_listening_ports_and_filter_dev_only() -> None:
+    win_netstat = (
+        "  Proto  Local Address          Foreign Address        State           PID\n"
+        "  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       888\n"
+        "  TCP    127.0.0.1:4173         0.0.0.0:0              LISTENING       1001\n"
+        "  TCP    [::1]:4173             [::]:0                 LISTENING       1001\n"
+        "  TCP    [::1]:5173             [::]:0                 LISTENING       2002\n"
+        "  TCP    127.0.0.1:8080         0.0.0.0:0              LISTENING       9999\n"
+        "  TCP    127.0.0.1:49999        0.0.0.0:0              TIME_WAIT       1001\n"
+    )
+    assert parse_netstat_listening_ports(win_netstat) == [
+        ("0.0.0.0", 135, 888),
+        ("127.0.0.1", 4173, 1001),
+        ("::1", 4173, 1001),
+        ("::1", 5173, 2002),
+        ("127.0.0.1", 8080, 9999),
+    ]
+
+    posix_lsof = (
+        "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+        "node    1001 user   20u  IPv4 0x1234      0t0  TCP 127.0.0.1:4173 (LISTEN)\n"
+        "python  3003 user   21u  IPv6 0x5678      0t0  TCP [::1]:8000 (LISTEN)\n"
+    )
+    assert parse_lsof_listening_ports(posix_lsof) == [
+        ("127.0.0.1", 4173, 1001),
+        ("::1", 8000, 3003),
+    ]
+
+    def _fake_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[-1] == "tcp":
+            return subprocess.CompletedProcess(cmd, 0, win_netstat, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    procs = [
+        RunningProcessInfo(pid=888, name="svchost.exe", command_line="svchost -k rpcss"),
+        RunningProcessInfo(pid=1001, name="node.exe", command_line="node vite --port 4173"),
+        RunningProcessInfo(pid=2002, name="python.exe", command_line="python -m http.server 5173"),
+        RunningProcessInfo(pid=9999, name="python.exe", command_line="gitit app"),
+    ]
+    entries = list_dev_listening_ports(
+        runner=_fake_runner,
+        process_snapshot=procs,
+        platform="win32",
+        self_pid=9999,
+    )
+    assert entries == [
+        DevPortEntry(
+            port=4173,
+            pid=1001,
+            process_name="node.exe",
+            address="127.0.0.1",
+            url="http://localhost:4173/",
+            command_line="node vite --port 4173",
+        ),
+        DevPortEntry(
+            port=5173,
+            pid=2002,
+            process_name="python.exe",
+            address="::1",
+            url="http://localhost:5173/",
+            command_line="python -m http.server 5173",
+        ),
+    ]
+
+    # release_dev_port refuses self PID and delegates valid PIDs to taskkill
+    calls: list[list[str]] = []
+
+    def _kill_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    ok_self, msg_self = release_dev_port(9999, runner=_kill_runner, platform="win32", self_pid=9999)
+    assert ok_self is False
+    assert "gitit" in msg_self
+    assert calls == []
+
+    ok_kill, _msg_kill = release_dev_port(
+        1001, runner=_kill_runner, platform="win32", self_pid=9999
+    )
+    assert ok_kill is True
+    assert calls == [["taskkill", "/PID", "1001", "/T", "/F"]]

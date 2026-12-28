@@ -808,3 +808,55 @@ def test_scripts_env_view_node_environment_panel_status_and_install_buttons(
     assert view._node_modules_badge.text() == "node_modules OK"
     assert view._node_modules_badge.objectName() == "badgeClean"
     view.shutdown()
+
+
+def test_dev_ports_dialog_lists_opens_and_releases_ports(qtbot: Any) -> None:
+    from gitit.desktop.m2_dialogs import DevPortsDialog
+    from gitit.routines_ops import DevPortEntry
+
+    state = [
+        DevPortEntry(
+            port=4173,
+            pid=1111,
+            process_name="node.exe",
+            address="127.0.0.1",
+            url="http://localhost:4173/",
+            command_line="node vite preview --port 4173",
+        ),
+        DevPortEntry(
+            port=5173,
+            pid=2222,
+            process_name="python.exe",
+            address="::1",
+            url="http://localhost:5173/",
+            command_line="python -m http.server 5173",
+        ),
+    ]
+    opened: list[str] = []
+    killed: list[int] = []
+
+    def _lister() -> list[DevPortEntry]:
+        return list(state)
+
+    def _releaser(pid: int) -> tuple[bool, str]:
+        killed.append(pid)
+        state[:] = [item for item in state if item.pid != pid]
+        return True, f"已釋放 PID {pid}"
+
+    dlg = DevPortsDialog(
+        port_lister=_lister,
+        port_releaser=_releaser,
+        url_opener=opened.append,
+    )
+    qtbot.addWidget(dlg)
+    qtbot.waitUntil(lambda: len(dlg.entries) == 2 and not dlg._busy, timeout=5000)
+    assert dlg.ports_tree.topLevelItemCount() == 2
+
+    dlg.open_url_btn.click()
+    assert opened == ["http://localhost:4173/"]
+
+    dlg.release_btn.click()
+    qtbot.waitUntil(lambda: len(dlg.entries) == 1 and not dlg._busy, timeout=5000)
+    assert killed == [1111]
+    assert dlg.ports_tree.topLevelItem(0).text(0) == "5173"
+    dlg.close()

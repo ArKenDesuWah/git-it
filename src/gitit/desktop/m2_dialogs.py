@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -24,6 +26,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -46,6 +50,7 @@ from gitit.project_init import (
     validate_package_name,
     validate_project_name,
 )
+from gitit.routines_ops import DevPortEntry, list_dev_listening_ports, release_dev_port
 from gitit.uv_ops import InstalledUvTool, UvClient, parse_uv_tool_list
 
 
@@ -771,3 +776,209 @@ class GlobalUvToolsDialog(QDialog):
             self._set_busy(False, f"{label} 失敗：{exc}")
 
         self._runner.submit(fn, on_success=_on_ok, on_error=_on_err)
+
+
+class DevPortsDialog(QDialog):
+    """Inspect, open, and safely release listening local developer server ports."""
+
+    def __init__(
+        self,
+        *,
+        port_lister: Callable[[], list[DevPortEntry]] | None = None,
+        port_releaser: Callable[[int], tuple[bool, str]] | None = None,
+        url_opener: Callable[[str], Any] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Dev Ports — 本機開發伺服器管理")
+        self.setMinimumSize(700, 420)
+
+        self._port_lister = port_lister if port_lister is not None else list_dev_listening_ports
+        self._port_releaser = port_releaser if port_releaser is not None else release_dev_port
+        self._url_opener = (
+            url_opener
+            if url_opener is not None
+            else (lambda url: QDesktopServices.openUrl(QUrl(url)))
+        )
+        self._runner = TaskRunner(self, max_threads=1)
+        self._entries: list[DevPortEntry] = []
+        self._busy = False
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        header = QHBoxLayout()
+        title = QLabel("偵測到的本機開發伺服器 Port（已排除系統服務與 gitit 自身）")
+        title.setObjectName("sectionHeading")
+        self.refresh_btn = QPushButton("↻ 重新掃描")
+        self.refresh_btn.clicked.connect(self.refresh_ports)
+        self.release_all_btn = QPushButton("⏹ 全部釋放")
+        self.release_all_btn.setProperty("variant", "danger")
+        self.release_all_btn.clicked.connect(self._on_release_all)
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(self.refresh_btn)
+        header.addWidget(self.release_all_btn)
+        layout.addLayout(header)
+
+        self.ports_tree = QTreeWidget()
+        self.ports_tree.setHeaderLabels(["Port", "程序", "PID", "位址", "命令列"])
+        self.ports_tree.setRootIsDecorated(False)
+        self.ports_tree.setAlternatingRowColors(True)
+        self.ports_tree.setUniformRowHeights(True)
+        hdr = self.ports_tree.header()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.ports_tree.currentItemChanged.connect(lambda _c, _p: self._sync_buttons())
+        self.ports_tree.itemDoubleClicked.connect(lambda _item, _col: self._on_open_selected())
+        layout.addWidget(self.ports_tree, 1)
+
+        action_row = QHBoxLayout()
+        self.open_url_btn = QPushButton("🌐 開啟瀏覽器")
+        self.open_url_btn.setProperty("variant", "accentSoft")
+        self.open_url_btn.clicked.connect(self._on_open_selected)
+        self.release_btn = QPushButton("⏹ 釋放選取 Port")
+        self.release_btn.setProperty("variant", "danger")
+        self.release_btn.clicked.connect(self._on_release_selected)
+        close_btn = QPushButton("關閉")
+        close_btn.clicked.connect(self.accept)
+        action_row.addWidget(self.open_url_btn)
+        action_row.addWidget(self.release_btn)
+        action_row.addStretch(1)
+        action_row.addWidget(close_btn)
+        layout.addLayout(action_row)
+
+        self.status_label = QLabel("")
+        self.status_label.setObjectName("mutedText")
+        self.status_label.setWordWrap(True)
+        layout.addWidget(self.status_label)
+
+        self.refresh_ports()
+
+    @property
+    def entries(self) -> tuple[DevPortEntry, ...]:
+        return tuple(self._entries)
+
+    def refresh_ports(self) -> None:
+        if self._busy:
+            return
+        self._set_busy(True, "正在掃描本機開發伺服器 Port…")
+
+        def _on_ok(items: list[DevPortEntry]) -> None:
+            self._entries = list(items)
+            self.ports_tree.clear()
+            for entry in self._entries:
+                cmd_text = entry.command_line or "(無法讀取命令列)"
+                row = QTreeWidgetItem(
+                    [
+                        str(entry.port),
+                        entry.process_name,
+                        str(entry.pid),
+                        entry.address,
+                        cmd_text,
+                    ]
+                )
+                row.setData(0, Qt.ItemDataRole.UserRole, entry)
+                row.setToolTip(4, cmd_text)
+                self.ports_tree.addTopLevelItem(row)
+            if self._entries:
+                self.ports_tree.setCurrentItem(self.ports_tree.topLevelItem(0))
+                self._set_busy(False, f"共偵測到 {len(self._entries)} 個開發伺服器監聽 Port。")
+            else:
+                self._set_busy(False, "目前沒有偵測到殘留的本機開發伺服器 Port。")
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False, f"掃描失敗：{exc}")
+
+        self._runner.submit(self._port_lister, on_success=_on_ok, on_error=_on_err)
+
+    def _selected_entry(self) -> DevPortEntry | None:
+        item = self.ports_tree.currentItem()
+        if item is None:
+            return None
+        entry = item.data(0, Qt.ItemDataRole.UserRole)
+        return entry if isinstance(entry, DevPortEntry) else None
+
+    def _set_busy(self, busy: bool, message: str) -> None:
+        self._busy = busy
+        self.status_label.setText(message)
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        has_sel = self._selected_entry() is not None
+        self.refresh_btn.setEnabled(not self._busy)
+        self.release_all_btn.setEnabled(not self._busy and len(self._entries) > 0)
+        self.open_url_btn.setEnabled(not self._busy and has_sel)
+        self.release_btn.setEnabled(not self._busy and has_sel)
+
+    def _on_open_selected(self) -> None:
+        entry = self._selected_entry()
+        if entry is not None:
+            self._url_opener(entry.url)
+
+    def _on_release_selected(self) -> None:
+        entry = self._selected_entry()
+        if entry is None or self._busy:
+            return
+        self._set_busy(True, f"正在釋放 Port {entry.port}（PID {entry.pid}）…")
+
+        def _on_ok(result: tuple[bool, str]) -> None:
+            ok, msg = result
+            self._busy = False
+            self.status_label.setText(msg)
+            if ok:
+                self.refresh_ports()
+            else:
+                self._sync_buttons()
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False, f"釋放失敗：{exc}")
+
+        self._runner.submit(
+            lambda: self._port_releaser(entry.pid),
+            on_success=_on_ok,
+            on_error=_on_err,
+        )
+
+    def _on_release_all(self) -> None:
+        if self._busy or not self._entries:
+            return
+        unique_pids = list(dict.fromkeys(entry.pid for entry in self._entries))
+        answer = QMessageBox.question(
+            self,
+            "確認全部釋放",
+            f"確定要中止目前列出的 {len(unique_pids)} 個開發伺服器行程樹"
+            f"（共 {len(self._entries)} 個 Port）嗎？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._set_busy(True, f"正在釋放 {len(unique_pids)} 個開發伺服器行程樹…")
+
+        def _worker() -> tuple[int, int]:
+            ok_count = 0
+            fail_count = 0
+            for pid in unique_pids:
+                ok, _msg = self._port_releaser(pid)
+                if ok:
+                    ok_count += 1
+                else:
+                    fail_count += 1
+            return ok_count, fail_count
+
+        def _on_ok(counts: tuple[int, int]) -> None:
+            ok_count, fail_count = counts
+            self._busy = False
+            self.status_label.setText(
+                f"已釋放 {ok_count} 個行程樹" + (f"，{fail_count} 個失敗。" if fail_count else "。")
+            )
+            self.refresh_ports()
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False, f"全部釋放失敗：{exc}")
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)

@@ -8,10 +8,21 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
-from PySide6.QtCore import QMimeData, QPoint, QProcess, QProcessEnvironment, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QMimeData,
+    QPoint,
+    QProcess,
+    QProcessEnvironment,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
     QDrag,
     QDragEnterEvent,
     QDragLeaveEvent,
@@ -46,6 +57,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -58,6 +70,7 @@ from gitit.desktop.ansi_console import (
 )
 from gitit.desktop.workers import TaskRunner
 from gitit.platform.app_identity import get_console_fallback_encoding
+from gitit.routines_ops import extract_local_dev_urls, terminate_process_tree
 from gitit.scripts_ops import (
     NodeProjectInfo,
     ProjectScript,
@@ -154,6 +167,8 @@ class _ProjectConsoleSession:
     last_exit_code: int | None = None
     command_history: list[str] = field(default_factory=list)
     history_index: int = 0
+    detected_urls: list[tuple[str, int]] = field(default_factory=list)
+    url_scan_tail: str = ""
 
     @property
     def is_running(self) -> bool:
@@ -492,6 +507,7 @@ class ScriptsEnvView(QWidget):
     open_file_requested = Signal(object)  # Path (setting/script file to open in editor)
     status_message = Signal(str, str)  # message, tone ("info" | "success" | "warning" | "error")
     inline_process_state_changed = Signal(str, bool, int)  # project_key, running, pid
+    open_dev_ports_requested = Signal()
     scripts_refreshed = Signal()
 
     def __init__(
@@ -499,10 +515,16 @@ class ScriptsEnvView(QWidget):
         *,
         tokens: ThemeTokens = TWILIGHT_FORGE,
         uv_factory: Callable[[Path], UvClient] = UvClient,
+        url_opener: Callable[[str], Any] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._tokens = tokens
+        self._url_opener = (
+            url_opener
+            if url_opener is not None
+            else (lambda url: QDesktopServices.openUrl(QUrl(url)))
+        )
         self._project_dir: Path | None = None
         self._active_project_key: str | None = None
         self._config_path: Path | None = None
@@ -731,6 +753,15 @@ class ScriptsEnvView(QWidget):
         self._exit_badge.setObjectName("badgeStack")
         self._exit_badge.setVisible(False)
 
+        self.open_url_btn = QToolButton()
+        self.open_url_btn.setProperty("variant", "accentSoft")
+        self.open_url_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.open_url_btn.setToolTip("點擊開啟最新偵測到的本機開發伺服器網址")
+        self.open_url_btn.clicked.connect(self._on_open_detected_url_clicked)
+        self._open_url_menu = QMenu(self.open_url_btn)
+        self.open_url_btn.setMenu(self._open_url_menu)
+        self.open_url_btn.setVisible(False)
+
         self.stop_btn = QPushButton("⏹ Stop")
         self.stop_btn.setProperty("variant", "danger")
         self.stop_btn.setEnabled(False)
@@ -747,12 +778,18 @@ class ScriptsEnvView(QWidget):
         clear_btn = QPushButton("Clear")
         clear_btn.clicked.connect(self._clear_console)
 
+        self.dev_ports_btn = QPushButton("⚡ Ports")
+        self.dev_ports_btn.setToolTip("管理並釋放殘留的本機開發伺服器 Port")
+        self.dev_ports_btn.clicked.connect(self.open_dev_ports_requested.emit)
+
         con_header.addWidget(con_title)
         con_header.addWidget(self._cmd_label, 1)
         con_header.addWidget(self._exit_badge)
+        con_header.addWidget(self.open_url_btn)
         con_header.addWidget(self.stop_btn)
         con_header.addWidget(copy_btn)
         con_header.addWidget(clear_btn)
+        con_header.addWidget(self.dev_ports_btn)
         con_layout.addLayout(con_header)
 
         con_layout.addWidget(self._console_stack, 1)
@@ -798,6 +835,12 @@ class ScriptsEnvView(QWidget):
         session = self._active_session()
         return session.viewer if session is not None else self._idle_console_viewer
 
+    @property
+    def detected_urls(self) -> tuple[tuple[str, int], ...]:
+        """Return deduplicated `(url, port)` pairs detected in the active console session."""
+        session = self._active_session()
+        return tuple(session.detected_urls) if session is not None else ()
+
     def apply_theme(self, tokens: ThemeTokens) -> None:
         """Update active ThemeTokens used for rendering ANSI console colors."""
         self._tokens = tokens
@@ -836,6 +879,7 @@ class ScriptsEnvView(QWidget):
             self._cmd_label.setText(_IDLE_CMD_TEXT)
             self._exit_badge.setText("")
             self._exit_badge.setVisible(False)
+            self._sync_detected_url_button(None)
             self.stop_btn.setEnabled(False)
             self._set_prompt_state(
                 "$ >",
@@ -852,6 +896,7 @@ class ScriptsEnvView(QWidget):
         self._exit_badge.style().unpolish(self._exit_badge)
         self._exit_badge.style().polish(self._exit_badge)
         self._exit_badge.setVisible(session.exit_badge_visible)
+        self._sync_detected_url_button(session)
         self.stop_btn.setEnabled(is_running)
         if is_running:
             self._set_prompt_state(
@@ -904,9 +949,79 @@ class ScriptsEnvView(QWidget):
         self._prompt_submit_btn.setText(submit_text)
         self._prompt_submit_btn.setEnabled(enabled)
 
+    def _open_url(self, url: str) -> None:
+        self._url_opener(url)
+
+    def _on_open_detected_url_clicked(self) -> None:
+        session = self._active_session()
+        if session is not None and session.detected_urls:
+            self._open_url(session.detected_urls[-1][0])
+
+    def _sync_detected_url_button(self, session: _ProjectConsoleSession | None) -> None:
+        self._open_url_menu.clear()
+        if session is None or not session.detected_urls:
+            self.open_url_btn.setVisible(False)
+            return
+        latest_url, latest_port = session.detected_urls[-1]
+        self.open_url_btn.setText(f"🌐 :{latest_port}")
+        self.open_url_btn.setToolTip(f"開啟 {latest_url}")
+        for url, _port in reversed(session.detected_urls):
+            self._open_url_menu.addAction(
+                f"🌐 {url}",
+                lambda _checked=False, target=url: self._open_url(target),
+            )
+        self._open_url_menu.addSeparator()
+        self._open_url_menu.addAction(
+            f"複製最新網址 ({latest_url})",
+            lambda _checked=False, target=latest_url: QGuiApplication.clipboard().setText(target),
+        )
+        self.open_url_btn.setVisible(True)
+
+    def _scan_session_urls(
+        self,
+        session: _ProjectConsoleSession,
+        text: str,
+        *,
+        flush: bool = False,
+    ) -> None:
+        combined = session.url_scan_tail + text
+        if not combined:
+            return
+        if flush:
+            scan_target = combined
+            session.url_scan_tail = ""
+        else:
+            last_break = max(combined.rfind("\n"), combined.rfind("\r"))
+            if last_break >= 0:
+                scan_target = combined[: last_break + 1]
+                session.url_scan_tail = combined[last_break + 1 :][-512:]
+            elif combined.endswith((" ", "\t", "/")):
+                scan_target = combined
+                session.url_scan_tail = combined[-512:]
+            else:
+                session.url_scan_tail = combined[-512:]
+                return
+
+        found = extract_local_dev_urls(scan_target)
+        if not found:
+            return
+        added = False
+        existing = set(session.detected_urls)
+        for item in found:
+            if item not in existing:
+                session.detected_urls.append(item)
+                existing.add(item)
+                added = True
+        if added and session is self._active_session():
+            self._sync_detected_url_button(session)
+
     def _clear_session_console(self, session: _ProjectConsoleSession) -> None:
         session.viewer.clear()
         session.ansi_parser.reset()
+        session.detected_urls.clear()
+        session.url_scan_tail = ""
+        if session is self._active_session():
+            self._sync_detected_url_button(session)
 
     def _clear_console(self) -> None:
         session = self._active_session()
@@ -930,6 +1045,7 @@ class ScriptsEnvView(QWidget):
         spans = session.ansi_parser.feed(chunk)
         if spans:
             append_ansi_spans(session.viewer, spans, tokens=self._tokens)
+            self._scan_session_urls(session, "".join(span.text for span in spans))
 
     def _flush_session_streams(self, session: _ProjectConsoleSession) -> None:
         tail_text = session.utf8_decoder.decode(b"", final=True)
@@ -938,6 +1054,8 @@ class ScriptsEnvView(QWidget):
         tail_spans = session.ansi_parser.flush()
         if tail_spans:
             append_ansi_spans(session.viewer, tail_spans, tokens=self._tokens)
+            self._scan_session_urls(session, "".join(span.text for span in tail_spans))
+        self._scan_session_urls(session, "", flush=True)
         cursor = session.viewer.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         session.viewer.setTextCursor(cursor)
@@ -1739,11 +1857,17 @@ class ScriptsEnvView(QWidget):
         if proc is None:
             return
         if proc.state() != QProcess.ProcessState.NotRunning:
-            self._append_session_plain(session, "\n[gitit] 正在中止執行中的行程…\n")
-            proc.terminate()
-            if not proc.waitForFinished(1200):
-                proc.kill()
-                proc.waitForFinished(1000)
+            self._append_session_plain(session, "\n[gitit] 正在中止執行中的行程樹…\n")
+            pid = int(proc.processId())
+            # Terminate the full process tree FIRST while the parent PID is still alive
+            # so Windows `taskkill /T /F` catches `cmd.exe -> npx -> node.exe` children.
+            if pid > 0:
+                terminate_process_tree(pid)
+            if not proc.waitForFinished(1500):
+                proc.terminate()
+                if not proc.waitForFinished(800):
+                    proc.kill()
+                    proc.waitForFinished(1000)
 
     def stop_running_process(self) -> None:
         session = self._active_session()

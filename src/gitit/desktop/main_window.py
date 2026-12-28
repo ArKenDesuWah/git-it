@@ -46,6 +46,7 @@ from gitit.desktop.flow_layout import FlowLayout
 from gitit.desktop.history_view import HistoryFilter, HistoryView
 from gitit.desktop.library_home_view import LibraryHomeView
 from gitit.desktop.m2_dialogs import (
+    DevPortsDialog,
     GitHubCloneDialog,
     GlobalUvToolsDialog,
     ProjectInitWizardDialog,
@@ -435,6 +436,11 @@ class DevManagerWindow(QMainWindow):
         self._uv_tools_btn.clicked.connect(self.open_uv_tools_manager)
         top_layout.addWidget(self._uv_tools_btn)
 
+        self.dev_ports_top_btn = QPushButton("⚡ Ports")
+        self.dev_ports_top_btn.setToolTip("檢視並釋放殘留的本機開發伺服器 Port")
+        self.dev_ports_top_btn.clicked.connect(self.open_dev_ports_manager)
+        top_layout.addWidget(self.dev_ports_top_btn)
+
         self._theme_toggle_btn = QToolButton()
         self._theme_toggle_btn.setText(self._tokens.name)
         self._theme_toggle_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -782,6 +788,7 @@ class DevManagerWindow(QMainWindow):
         self.scripts_env_view.inline_process_state_changed.connect(
             self._on_inline_process_state_changed
         )
+        self.scripts_env_view.open_dev_ports_requested.connect(self.open_dev_ports_manager)
         self.scripts_env_view.scripts_refreshed.connect(self._on_scripts_refreshed)
 
         self.tabs.addTab(self.overview_view, "✦ Overview")
@@ -2547,6 +2554,10 @@ class DevManagerWindow(QMainWindow):
 
     def open_uv_tools_manager(self) -> None:
         dlg = GlobalUvToolsDialog(parent=self)
+        dlg.exec()
+
+    def open_dev_ports_manager(self) -> None:
+        dlg = DevPortsDialog(parent=self)
         dlg.exec()
 
     def _on_open_file_in_editor(self, file_path: Path) -> None:
