@@ -95,10 +95,15 @@ from gitit.project_icons import resolve_project_icon
 from gitit.routines_ops import (
     AliveStatus,
     RoutineRunReport,
+    RoutineScriptAlert,
     RoutineSyncReport,
     check_all_projects_alive,
     check_project_alive,
     derive_alive_signature,
+    inspect_routine_script_alerts,
+    refresh_routine_script_snapshots,
+    resolve_routine_items,
+    resolve_routine_script_steps,
     run_routine,
     spawn_detached_project_command,
     stop_tracked_project,
@@ -323,6 +328,7 @@ class DevManagerWindow(QMainWindow):
             Callable[[SelfUpdateResult | None, Sequence[RunningInlineSession]], bool] | None
         ) = None,
         confirm_discard: Callable[[Sequence[ChangedFile]], bool] | None = None,
+        confirm_routine_alerts: (Callable[[Sequence[RoutineScriptAlert]], str] | None) = None,
         self_repo_dir: Path | None = None,
         self_restart_spawner: Callable[..., tuple[bool, str | None]] = spawn_self_restart_helper,
         parent: QWidget | None = None,
@@ -353,6 +359,7 @@ class DevManagerWindow(QMainWindow):
         self._confirm_close_running = confirm_close_running
         self._confirm_self_restart = confirm_self_restart
         self._confirm_discard = confirm_discard
+        self._confirm_routine_alerts = confirm_routine_alerts
         self._self_repo_dir = self_repo_dir if self_repo_dir is not None else detect_self_repo_dir()
         self._self_restart_spawner = self_restart_spawner
         self._self_update_busy = False
@@ -3106,16 +3113,79 @@ class DevManagerWindow(QMainWindow):
         self._runner.submit(_worker, on_success=_on_ok)
         return True
 
+    def _prompt_routine_script_alerts(
+        self,
+        routine_name: str,
+        alerts: Sequence[RoutineScriptAlert],
+    ) -> str:
+        lines: list[str] = []
+        has_updated = False
+        for alert in alerts:
+            icon = "⚠ 找不到" if alert.kind == "missing" else "↻ 已變更"
+            lines.append(f"• [{alert.project_name}] {icon}：{alert.detail}")
+            if alert.kind == "updated":
+                has_updated = True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(f"Routine「{routine_name}」腳本變更提醒")
+        box.setText(
+            f"偵測到 {len(alerts)} 個專案腳本與設定快照不一致：\n\n"
+            + "\n".join(lines[:10])
+            + (f"\n… 另有 {len(alerts) - 10} 項警告" if len(alerts) > 10 else "")
+            + "\n\n請選擇是否繼續執行（缺漏的腳本將被略過）："
+        )
+        update_btn = (
+            box.addButton("更新快照並繼續", QMessageBox.ButtonRole.AcceptRole)
+            if has_updated
+            else None
+        )
+        run_btn = box.addButton("忽略並繼續執行", QMessageBox.ButtonRole.ActionRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if update_btn is not None and clicked is update_btn:
+            return "update_and_run"
+        if clicked is run_btn:
+            return "run"
+        return "cancel"
+
     def run_routine_by_id(self, routine_id: str, *, include_sync: bool = True) -> bool:
-        """Execute a named Routine (batch sync + alive-guarded launches) in background."""
+        """Execute a named Routine (batch sync + script-checked launches)."""
         routine = find_routine(self._config, routine_id)
         if routine is None:
             self.show_banner(f"找不到 Routine：{routine_id}", tone="warning")
             return False
+
         proj_map = dict(self._projects_by_key)
+        alerts = inspect_routine_script_alerts(routine, proj_map, self._config)
+        if alerts:
+            decision = (
+                self._confirm_routine_alerts(alerts)
+                if self._confirm_routine_alerts is not None
+                else self._prompt_routine_script_alerts(routine.name, alerts)
+            )
+            if decision == "cancel":
+                return False
+            if decision == "update_and_run":
+                self._config = refresh_routine_script_snapshots(
+                    self._config,
+                    routine.id,
+                    proj_map,
+                )
+                self._persist_config()
+                routine = find_routine(self._config, routine_id) or routine
+
         cfg_snap = self._config
         pids_path = self._pids_path
         git_factory = self._git_factory
+        resolved_items = resolve_routine_items(routine, cfg_snap)
+        live_items = [
+            item
+            for item in resolved_items
+            if item.launch_enabled and item.effective_launch_mode == "live_output"
+        ]
         self.show_banner(f"正在執行 Routine「{routine.name}」…", tone="info")
 
         def _worker() -> RoutineRunReport:
@@ -3124,6 +3194,7 @@ class DevManagerWindow(QMainWindow):
                 proj_map,
                 cfg_snap,
                 include_sync=include_sync,
+                skip_live_output=True,
                 pids_path=pids_path,
                 git_factory=git_factory,
                 terminal_runner=lambda p, cmd: (
@@ -3157,10 +3228,44 @@ class DevManagerWindow(QMainWindow):
                         if launch.status == "launched"
                         else "process_match",
                     )
+
+            live_started = 0
+            live_skipped = 0
+            for item in live_items:
+                entry = proj_map.get(normalize_project_key(item.project_key))
+                if entry is None or not entry.path.is_dir():
+                    live_skipped += 1
+                    detail_lines.append(f"[live:missing] {item.project_key}: 專案資料夾不存在")
+                    continue
+                resolution = resolve_routine_script_steps(item, entry.path, entry.name, cfg_snap)
+                if not resolution.steps:
+                    live_skipped += 1
+                    reason = "；".join(a.detail for a in resolution.alerts) or "無可執行腳本"
+                    detail_lines.append(f"[live:skipped] {entry.name}: {reason}")
+                    continue
+                seq = [(st.display_name, st.command) for st in resolution.steps]
+                ok = self.scripts_env_view.run_project_command_sequence(
+                    entry.path,
+                    seq,
+                    project_display_name=entry.name,
+                )
+                if ok:
+                    live_started += 1
+                    step_names = " → ".join(st.display_name for st in resolution.steps)
+                    detail_lines.append(f"[live:started] {entry.name}: {step_names}")
+                else:
+                    live_skipped += 1
+                    detail_lines.append(f"[live:busy] {entry.name}: 已有執行中指令，略過")
+
             self.library_view.set_alive_statuses(self._alive_statuses)
             self._refresh_tray_menu()
-            tone = "warning" if attn > 0 else "success"
-            summary = f"Routine「{routine.name}」完成（啟動項目 {len(report.launches)}）"
+            total_launched = len(report.launches) + live_started
+            tone = "warning" if (attn > 0 or live_skipped > 0) else "success"
+            summary = f"Routine「{routine.name}」完成（啟動 {total_launched}）"
+            if live_started > 0:
+                summary += f"，其中 {live_started} 個於 Live Output 執行"
+            if live_skipped > 0:
+                summary += f"，{live_skipped} 個略過"
             if attn > 0:
                 summary += f"，{attn} 個 Git 專案需注意"
             self.show_banner(summary, tone=tone, detail="\n".join(detail_lines))

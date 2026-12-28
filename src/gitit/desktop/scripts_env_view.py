@@ -169,6 +169,10 @@ class _ProjectConsoleSession:
     history_index: int = 0
     detected_urls: list[tuple[str, int]] = field(default_factory=list)
     url_scan_tail: str = ""
+    project_dir: Path | None = None
+    pending_steps: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
+    step_index: int = 0
+    step_total: int = 0
 
     @property
     def is_running(self) -> bool:
@@ -1733,6 +1737,63 @@ class ScriptsEnvView(QWidget):
 
     # ==================== Script Execution (QProcess / Terminal) ====================
 
+    def _start_session_process(
+        self,
+        session: _ProjectConsoleSession,
+        project_dir: Path,
+        args: Sequence[str],
+        *,
+        display_command: str | None = None,
+        clear_console: bool = True,
+        header_line: str | None = None,
+        project_display_name: str | None = None,
+    ) -> bool:
+        clean_args = [str(part) for part in args if str(part)]
+        if not clean_args or not project_dir.is_dir():
+            return False
+
+        clean_env = build_clean_project_env(project_dir)
+        clean_path = next((v for k, v in clean_env.items() if k.upper() == "PATH"), None)
+        program = resolve_project_executable(project_dir, clean_args[0], search_path=clean_path)
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(project_dir))
+        qenv = QProcessEnvironment()
+        for key, val in clean_env.items():
+            qenv.insert(key, val)
+        proc.setProcessEnvironment(qenv)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.started.connect(lambda s=session, p=proc: self._on_process_started(s, p))
+        proc.readyReadStandardOutput.connect(
+            lambda s=session, p=proc: self._on_process_output(s, p)
+        )
+        proc.finished.connect(
+            lambda code, status, s=session, p=proc: self._on_process_finished(s, p, code, status)
+        )
+        proc.errorOccurred.connect(lambda err, s=session, p=proc: self._on_process_error(s, p, err))
+
+        shown_cmd = (display_command or "").strip() or " ".join(clean_args)
+        session.project_dir = project_dir
+        session.project_name = (
+            (project_display_name or "").strip() or session.project_name or project_dir.name
+        )
+        session.process = proc
+        session.process_start_ts = time.monotonic()
+        session.cmd_label_text = shown_cmd
+        session.exit_badge_text = "● Running…"
+        session.exit_badge_object_name = "badgeDirty"
+        session.exit_badge_visible = True
+        session.last_exit_code = None
+        session.utf8_decoder = _make_utf8_decoder()
+
+        if clear_console:
+            self._clear_session_console(session)
+        banner = header_line if header_line is not None else f"$ {shown_cmd}\n\n"
+        self._append_session_plain(session, banner)
+        if session is self._active_session():
+            self._sync_console_header()
+        proc.start(program, clean_args[1:])
+        return True
+
     def run_command_inline(
         self,
         command: Sequence[str],
@@ -1753,43 +1814,67 @@ class ScriptsEnvView(QWidget):
                 "warning",
             )
             return False
-
-        clean_env = build_clean_project_env(self._project_dir)
-        clean_path = next((v for k, v in clean_env.items() if k.upper() == "PATH"), None)
-        program = resolve_project_executable(self._project_dir, args[0], search_path=clean_path)
-        proc = QProcess(self)
-        proc.setWorkingDirectory(str(self._project_dir))
-        qenv = QProcessEnvironment()
-        for key, val in clean_env.items():
-            qenv.insert(key, val)
-        proc.setProcessEnvironment(qenv)
-        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        proc.started.connect(lambda s=session, p=proc: self._on_process_started(s, p))
-        proc.readyReadStandardOutput.connect(
-            lambda s=session, p=proc: self._on_process_output(s, p)
+        session.pending_steps.clear()
+        session.step_index = 1
+        session.step_total = 1
+        return self._start_session_process(
+            session,
+            self._project_dir,
+            args,
+            display_command=display_command,
+            clear_console=True,
+            project_display_name=self._project_display_name or self._project_dir.name,
         )
-        proc.finished.connect(
-            lambda code, status, s=session, p=proc: self._on_process_finished(s, p, code, status)
+
+    def run_project_command_sequence(
+        self,
+        project_dir: Path,
+        steps: Sequence[tuple[str, Sequence[str]]],
+        *,
+        project_display_name: str | None = None,
+    ) -> bool:
+        """Run sequential `(label, argv)` steps inside `project_dir`'s isolated Live Output."""
+        if not project_dir.is_dir():
+            return False
+        normalized: list[tuple[str, tuple[str, ...]]] = []
+        for label, raw_cmd in steps:
+            argv = tuple(str(part) for part in raw_cmd if str(part))
+            if not argv:
+                continue
+            normalized.append(((label or "").strip() or " ".join(argv), argv))
+        if not normalized:
+            return False
+
+        project_key = normalize_project_key(project_dir)
+        session = self._get_or_create_session(project_key)
+        if session.is_running:
+            shown_name = (project_display_name or "").strip() or project_dir.name
+            self.status_message.emit(
+                f"此專案（{shown_name}）已有指令正在執行中，略過重複啟動。",
+                "warning",
+            )
+            return False
+
+        first_label, first_cmd = normalized[0]
+        session.pending_steps = normalized[1:]
+        session.step_total = len(normalized)
+        session.step_index = 1
+        cmd_text = " ".join(first_cmd)
+        if session.step_total > 1:
+            header = f"$ [1/{session.step_total} {first_label}] {cmd_text}\n\n"
+            shown_cmd = f"[1/{session.step_total}] {first_label}: {cmd_text}"
+        else:
+            header = f"$ {cmd_text}\n\n"
+            shown_cmd = cmd_text
+        return self._start_session_process(
+            session,
+            project_dir,
+            first_cmd,
+            display_command=shown_cmd,
+            clear_console=True,
+            header_line=header,
+            project_display_name=project_display_name or project_dir.name,
         )
-        proc.errorOccurred.connect(lambda err, s=session, p=proc: self._on_process_error(s, p, err))
-
-        shown_cmd = (display_command or "").strip() or " ".join(args)
-        session.project_name = self._project_display_name or self._project_dir.name
-        session.process = proc
-        session.process_start_ts = time.monotonic()
-        session.cmd_label_text = shown_cmd
-        session.exit_badge_text = "● Running…"
-        session.exit_badge_object_name = "badgeDirty"
-        session.exit_badge_visible = True
-        session.last_exit_code = None
-        session.utf8_decoder = _make_utf8_decoder()
-
-        self._clear_session_console(session)
-        self._append_session_plain(session, f"$ {shown_cmd}\n\n")
-        if session is self._active_session():
-            self._sync_console_header()
-        proc.start(program, args[1:])
-        return True
 
     def submit_console_input(self) -> bool:
         """Run a typed command when idle, or send stdin to the running process."""
@@ -1853,6 +1938,7 @@ class ScriptsEnvView(QWidget):
             self.command_input.setText(session.command_history[new_idx])
 
     def _stop_session_process(self, session: _ProjectConsoleSession) -> None:
+        session.pending_steps.clear()
         proc = session.process
         if proc is None:
             return
@@ -1915,6 +2001,32 @@ class ScriptsEnvView(QWidget):
         self._flush_session_streams(session)
         elapsed = time.monotonic() - session.process_start_ts
         session.last_exit_code = exit_code
+        session.process = None
+        proc.deleteLater()
+
+        if exit_code == 0 and session.pending_steps and session.project_dir is not None:
+            next_label, next_cmd = session.pending_steps.pop(0)
+            session.step_index += 1
+            cmd_text = " ".join(next_cmd)
+            divider = (
+                f"\n── ✓ 步驟完成 ({elapsed:.1f}s) · "
+                f"▶ 下一步 [{session.step_index}/{session.step_total} {next_label}]: "
+                f"{cmd_text} ──\n\n"
+            )
+            shown_cmd = f"[{session.step_index}/{session.step_total}] {next_label}: {cmd_text}"
+            started = self._start_session_process(
+                session,
+                session.project_dir,
+                next_cmd,
+                display_command=shown_cmd,
+                clear_console=False,
+                header_line=divider,
+                project_display_name=session.project_name,
+            )
+            if started:
+                return
+            session.pending_steps.clear()
+
         if exit_code == 0:
             session.exit_badge_text = f"✓ Exit 0 · {elapsed:.1f}s"
             session.exit_badge_object_name = "badgeClean"
@@ -1929,11 +2041,18 @@ class ScriptsEnvView(QWidget):
                 ),
             ]
         else:
+            skipped_count = len(session.pending_steps)
+            session.pending_steps.clear()
             session.exit_badge_text = f"✕ Exit {exit_code} · {elapsed:.1f}s"
             session.exit_badge_object_name = "badgeDirty"
+            abort_note = (
+                f"\n⚠ 步驟失敗（Exit {exit_code}），已中止後續 {skipped_count} 個步驟。\n"
+                if skipped_count > 0
+                else ""
+            )
             footer_spans = [
                 AnsiSpan(
-                    text=f"\n✕ 已結束 (Exit {exit_code} · {elapsed:.1f}s)\n",
+                    text=f"\n✕ 已結束 (Exit {exit_code} · {elapsed:.1f}s)\n{abort_note}",
                     style=AnsiStyle(fg=self._tokens.status_danger, bold=True),
                 ),
             ]
@@ -1943,8 +2062,6 @@ class ScriptsEnvView(QWidget):
         session.viewer.setTextCursor(cursor)
         session.viewer.ensureCursorVisible()
         session.exit_badge_visible = True
-        session.process = None
-        proc.deleteLater()
         if session is self._active_session():
             if self._project_dir is not None and self._node_info.is_node_project:
                 self._node_info = inspect_node_project(self._project_dir)

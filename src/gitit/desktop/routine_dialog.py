@@ -29,13 +29,15 @@ from PySide6.QtWidgets import (
 )
 
 from gitit.routines_ops import derive_alive_signature, summarize_routine_counts
-from gitit.scripts_ops import discover_project_scripts, parse_command_args
+from gitit.scripts_ops import ProjectScript, discover_project_scripts, parse_command_args
 from gitit.workspace import (
     ProjectEntry,
     RoutineDef,
     RoutineItemDef,
+    RoutineScriptStep,
     WorkspaceConfig,
     get_project_custom_scripts,
+    get_project_script_labels,
     get_project_script_order,
     normalize_project_key,
     slugify_routine_id,
@@ -163,28 +165,68 @@ class _OpenProjectRow(QFrame):
         top.addWidget(cat_lbl)
         top.addStretch(1)
 
-        self.term_check = QCheckBox("開終端機")
-        self.term_check.setToolTip("勾選後在可見終端機執行；未勾選則於背景常駐啟動 (Dock Launch)")
-        self.term_check.setChecked(
-            bool(existing is not None and existing.launch_enabled and existing.launch_in_terminal)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("內建 Live Output", "live_output")
+        self.mode_combo.addItem("外部終端機", "terminal")
+        self.mode_combo.addItem("背景常駐 (Dock)", "dock")
+        self.mode_combo.setToolTip("選擇此專案在 Routine 中的啟動方式")
+        initial_mode = (
+            existing.effective_launch_mode
+            if existing is not None and existing.launch_enabled
+            else "live_output"
         )
-        top.addWidget(self.term_check)
+        m_idx = self.mode_combo.findData(initial_mode)
+        if m_idx >= 0:
+            self.mode_combo.setCurrentIndex(m_idx)
+        self.mode_combo.currentIndexChanged.connect(lambda _i: self.changed.emit())
+        top.addWidget(self.mode_combo)
         outer.addLayout(top)
 
+        self._scripts: list[ProjectScript] = discover_project_scripts(
+            entry.path,
+            custom_scripts=get_project_custom_scripts(config, entry.key),
+            script_order=get_project_script_order(config, entry.key),
+            script_labels=get_project_script_labels(config, entry.key),
+        )
+        self._scripts_by_id: dict[str, ProjectScript] = {sc.script_id: sc for sc in self._scripts}
+        self._steps: list[RoutineScriptStep] = (
+            list(existing.launch_scripts) if existing is not None else []
+        )
+
         self._detail_wrap = QWidget()
-        detail = QHBoxLayout(self._detail_wrap)
-        detail.setContentsMargins(22, 0, 0, 0)
+        detail_col = QVBoxLayout(self._detail_wrap)
+        detail_col.setContentsMargins(22, 0, 0, 0)
+        detail_col.setSpacing(6)
+
+        picker_row = QHBoxLayout()
+        picker_row.setSpacing(6)
+        self.script_picker = QComboBox()
+        self.script_picker.setMinimumWidth(220)
+        for sc in self._scripts:
+            self.script_picker.addItem(f"{sc.display_name}  ({sc.command_display})", sc.script_id)
+        self.add_step_btn = QPushButton("+ 加入步驟")
+        self.add_step_btn.setEnabled(len(self._scripts) > 0)
+        self.add_step_btn.clicked.connect(self._on_add_selected_script)
+        picker_row.addWidget(QLabel("專案腳本："))
+        picker_row.addWidget(self.script_picker, 1)
+        picker_row.addWidget(self.add_step_btn)
+        detail_col.addLayout(picker_row)
+
+        self._steps_host = QWidget()
+        self._steps_layout = QVBoxLayout(self._steps_host)
+        self._steps_layout.setContentsMargins(0, 0, 0, 0)
+        self._steps_layout.setSpacing(4)
+        detail_col.addWidget(self._steps_host)
+
+        self._fallback_row = QWidget()
+        detail = QHBoxLayout(self._fallback_row)
+        detail.setContentsMargins(0, 0, 0, 0)
         detail.setSpacing(8)
 
         self.cmd_combo = QComboBox()
         self.cmd_combo.setEditable(True)
         self.cmd_combo.setMinimumWidth(220)
-        scripts = discover_project_scripts(
-            entry.path,
-            custom_scripts=get_project_custom_scripts(config, entry.key),
-            script_order=get_project_script_order(config, entry.key),
-        )
-        for sc in scripts:
+        for sc in self._scripts:
             self.cmd_combo.addItem(" ".join(sc.command))
         if existing is not None and existing.launch_command:
             self.cmd_combo.setEditText(" ".join(existing.launch_command))
@@ -205,10 +247,143 @@ class _OpenProjectRow(QFrame):
         detail.addWidget(self.cmd_combo, 1)
         detail.addWidget(QLabel("Alive："))
         detail.addWidget(self.alive_edit)
+        detail_col.addWidget(self._fallback_row)
         outer.addWidget(self._detail_wrap)
 
+        self._render_steps()
         self.open_check.toggled.connect(self._on_toggled)
         self._sync_enabled()
+
+    @property
+    def selected_launch_mode(self) -> str:
+        return str(self.mode_combo.currentData() or "live_output")
+
+    @property
+    def selected_steps(self) -> tuple[RoutineScriptStep, ...]:
+        return tuple(self._steps)
+
+    def set_launch_mode(self, mode: str) -> None:
+        idx = self.mode_combo.findData(mode)
+        if idx >= 0:
+            self.mode_combo.setCurrentIndex(idx)
+
+    def add_script_step(self, script_id: str) -> bool:
+        sc = self._scripts_by_id.get(script_id)
+        if sc is None:
+            return False
+        self._steps.append(
+            RoutineScriptStep(
+                script_id=sc.script_id,
+                label=sc.display_name,
+                expected_command=tuple(sc.command),
+            )
+        )
+        self._render_steps()
+        self.changed.emit()
+        return True
+
+    def set_script_steps(self, script_ids: Sequence[str]) -> None:
+        self._steps.clear()
+        for sid in script_ids:
+            sc = self._scripts_by_id.get(sid)
+            if sc is not None:
+                self._steps.append(
+                    RoutineScriptStep(
+                        script_id=sc.script_id,
+                        label=sc.display_name,
+                        expected_command=tuple(sc.command),
+                    )
+                )
+        self._render_steps()
+        self.changed.emit()
+
+    def _on_add_selected_script(self) -> None:
+        sid = self.script_picker.currentData()
+        if isinstance(sid, str) and sid:
+            self.add_script_step(sid)
+
+    def _move_step(self, idx: int, delta: int) -> None:
+        target = idx + delta
+        if not (0 <= idx < len(self._steps) and 0 <= target < len(self._steps)):
+            return
+        self._steps[idx], self._steps[target] = self._steps[target], self._steps[idx]
+        self._render_steps()
+        self.changed.emit()
+
+    def _sync_step(self, idx: int) -> None:
+        if not (0 <= idx < len(self._steps)):
+            return
+        st = self._steps[idx]
+        sc = self._scripts_by_id.get(st.script_id)
+        if sc is None:
+            return
+        self._steps[idx] = RoutineScriptStep(
+            script_id=sc.script_id,
+            label=sc.display_name,
+            expected_command=tuple(sc.command),
+        )
+        self._render_steps()
+        self.changed.emit()
+
+    def _remove_step(self, idx: int) -> None:
+        if not (0 <= idx < len(self._steps)):
+            return
+        self._steps.pop(idx)
+        self._render_steps()
+        self.changed.emit()
+
+    def _render_steps(self) -> None:
+        _clear_layout_widgets(self._steps_layout)
+        has_steps = len(self._steps) > 0
+        self._steps_host.setVisible(has_steps)
+        self._fallback_row.setVisible(not has_steps)
+        for idx, step in enumerate(self._steps):
+            chip = QFrame()
+            chip.setObjectName("previewBox")
+            h = QHBoxLayout(chip)
+            h.setContentsMargins(8, 4, 8, 4)
+            h.setSpacing(6)
+            current = self._scripts_by_id.get(step.script_id)
+            label_text = step.label or step.script_id
+            cmd_text = (
+                current.command_display
+                if current is not None
+                else (" ".join(step.expected_command) or "(missing)")
+            )
+            lbl = QLabel(f"{idx + 1}. {label_text}  —  {cmd_text}")
+            lbl.setObjectName("monoText")
+            h.addWidget(lbl, 1)
+
+            if current is None:
+                warn = QLabel("⚠ 找不到腳本")
+                warn.setObjectName("badgeDirty")
+                h.addWidget(warn)
+            elif step.expected_command and tuple(current.command) != tuple(step.expected_command):
+                warn = QLabel("⚠ 指令已變更")
+                warn.setObjectName("badgeDirty")
+                warn.setToolTip(
+                    f"舊：{' '.join(step.expected_command)}\n新：{current.command_display}"
+                )
+                h.addWidget(warn)
+                sync_btn = QPushButton("↻ 同步")
+                sync_btn.clicked.connect(lambda _c=False, i=idx: self._sync_step(i))
+                h.addWidget(sync_btn)
+
+            up_btn = QPushButton("↑")
+            up_btn.setFixedWidth(28)
+            up_btn.setEnabled(idx > 0)
+            up_btn.clicked.connect(lambda _c=False, i=idx: self._move_step(i, -1))
+            dn_btn = QPushButton("↓")
+            dn_btn.setFixedWidth(28)
+            dn_btn.setEnabled(idx < len(self._steps) - 1)
+            dn_btn.clicked.connect(lambda _c=False, i=idx: self._move_step(i, 1))
+            rm_btn = QPushButton("✕")
+            rm_btn.setFixedWidth(28)
+            rm_btn.clicked.connect(lambda _c=False, i=idx: self._remove_step(i))
+            h.addWidget(up_btn)
+            h.addWidget(dn_btn)
+            h.addWidget(rm_btn)
+            self._steps_layout.addWidget(chip)
 
     def _on_toggled(self, _checked: bool) -> None:
         self._sync_enabled()
@@ -216,7 +391,7 @@ class _OpenProjectRow(QFrame):
 
     def _sync_enabled(self) -> None:
         on = self.open_check.isChecked()
-        self.term_check.setEnabled(on)
+        self.mode_combo.setEnabled(on)
         self._detail_wrap.setVisible(on)
 
 
@@ -465,6 +640,8 @@ class RoutineEditorDialog(QDialog):
         *,
         command: Sequence[str] | None = None,
         in_terminal: bool | None = None,
+        launch_mode: str | None = None,
+        script_ids: Sequence[str] | None = None,
         alive_match: str | None = None,
     ) -> bool:
         """Toggle and optionally configure a project inside Tab 1 (`Open 開啟`)."""
@@ -474,8 +651,12 @@ class RoutineEditorDialog(QDialog):
         row.open_check.setChecked(enabled)
         if command is not None:
             row.cmd_combo.setEditText(" ".join(command))
-        if in_terminal is not None:
-            row.term_check.setChecked(in_terminal)
+        if launch_mode is not None:
+            row.set_launch_mode(launch_mode)
+        elif in_terminal is not None:
+            row.set_launch_mode("terminal" if in_terminal else "dock")
+        if script_ids is not None:
+            row.set_script_steps(script_ids)
         if alive_match is not None:
             row.alive_edit.setText(alive_match)
         return True
@@ -538,14 +719,18 @@ class RoutineEditorDialog(QDialog):
             if not do_sync and not do_open:
                 continue
             cmd = parse_command_args(open_row.cmd_combo.currentText()) if open_row else ()
+            mode = open_row.selected_launch_mode if open_row else ""
+            steps = open_row.selected_steps if open_row else ()
             merged_items.append(
                 RoutineItemDef(
                     project_key=entry.key,
                     sync_git=do_sync,
                     launch_enabled=do_open,
-                    launch_command=cmd if do_open else (),
-                    launch_in_terminal=open_row.term_check.isChecked() if open_row else False,
+                    launch_command=cmd if (do_open and not steps) else (),
+                    launch_in_terminal=(mode == "terminal") if do_open else False,
                     alive_match=open_row.alive_edit.text().strip() if open_row else "",
+                    launch_mode=mode if do_open else "",
+                    launch_scripts=steps if do_open else (),
                 )
             )
 

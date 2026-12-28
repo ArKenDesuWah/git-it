@@ -143,6 +143,18 @@ class AppearanceConfig:
 
 
 @dataclass(frozen=True)
+class RoutineScriptStep:
+    """Reference to a discovered project script executed inside a Routine."""
+
+    script_id: str
+    label: str = ""
+    expected_command: tuple[str, ...] = ()
+
+
+_VALID_LAUNCH_MODES = frozenset({"live_output", "terminal", "dock"})
+
+
+@dataclass(frozen=True)
 class RoutineItemDef:
     """Single project entry inside a named Application Dock Routine."""
 
@@ -152,6 +164,15 @@ class RoutineItemDef:
     launch_command: tuple[str, ...] = ()
     launch_in_terminal: bool = False
     alive_match: str = ""
+    launch_mode: str = ""
+    launch_scripts: tuple[RoutineScriptStep, ...] = ()
+
+    @property
+    def effective_launch_mode(self) -> str:
+        """Normalize launch mode (`live_output` | `terminal` | `dock`) with legacy compat."""
+        if self.launch_mode in _VALID_LAUNCH_MODES:
+            return self.launch_mode
+        return "terminal" if self.launch_in_terminal else "dock"
 
 
 @dataclass(frozen=True)
@@ -1475,6 +1496,26 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
                     raw_pk = str(entry_obj.get("projectKey") or "").strip()
                     if not raw_pk:
                         continue
+                    raw_mode = str(entry_obj.get("launchMode") or "").strip()
+                    launch_mode = raw_mode if raw_mode in _VALID_LAUNCH_MODES else ""
+                    parsed_steps: list[RoutineScriptStep] = []
+                    raw_steps = entry_obj.get("launchScripts")
+                    if isinstance(raw_steps, list):
+                        for step_obj in raw_steps:
+                            if not isinstance(step_obj, dict):
+                                continue
+                            sid = str(step_obj.get("scriptId") or "").strip()
+                            if not sid:
+                                continue
+                            parsed_steps.append(
+                                RoutineScriptStep(
+                                    script_id=sid,
+                                    label=str(step_obj.get("label") or "").strip(),
+                                    expected_command=_str_list_allow_empty(
+                                        step_obj.get("expectedCommand"), ()
+                                    ),
+                                )
+                            )
                     parsed_items.append(
                         RoutineItemDef(
                             project_key=normalize_project_key(raw_pk),
@@ -1485,6 +1526,8 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
                             ),
                             launch_in_terminal=bool(entry_obj.get("launchInTerminal", False)),
                             alive_match=str(entry_obj.get("aliveMatch") or "").strip(),
+                            launch_mode=launch_mode,
+                            launch_scripts=tuple(parsed_steps),
                         )
                     )
             include_routines = tuple(
@@ -1656,6 +1699,25 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
                                 "launchCommand": list(item.launch_command),
                                 "launchInTerminal": item.launch_in_terminal,
                                 "aliveMatch": item.alive_match,
+                                **(
+                                    {"launchMode": item.launch_mode}
+                                    if item.launch_mode in _VALID_LAUNCH_MODES
+                                    else {}
+                                ),
+                                **(
+                                    {
+                                        "launchScripts": [
+                                            {
+                                                "scriptId": st.script_id,
+                                                "label": st.label,
+                                                "expectedCommand": list(st.expected_command),
+                                            }
+                                            for st in item.launch_scripts
+                                        ]
+                                    }
+                                    if item.launch_scripts
+                                    else {}
+                                ),
                             }
                             for item in routine.items
                         ],

@@ -18,12 +18,15 @@ from gitit.routines_ops import (
     check_project_alive,
     derive_alive_signature,
     extract_local_dev_urls,
+    inspect_routine_script_alerts,
     list_dev_listening_ports,
     load_tracked_pids,
     parse_lsof_listening_ports,
     parse_netstat_listening_ports,
+    refresh_routine_script_snapshots,
     release_dev_port,
     resolve_routine_items,
+    resolve_routine_script_steps,
     run_routine,
     save_tracked_pids,
     spawn_detached_project_command,
@@ -36,6 +39,7 @@ from gitit.workspace import (
     RootScanMode,
     RoutineDef,
     RoutineItemDef,
+    RoutineScriptStep,
     WorkspaceConfig,
     WorkspaceRoot,
     delete_routine,
@@ -494,3 +498,109 @@ def test_parse_listening_ports_and_filter_dev_only() -> None:
     )
     assert ok_kill is True
     assert calls == [["taskkill", "/PID", "1001", "/T", "/F"]]
+
+
+def test_routine_script_steps_roundtrip_drift_alerts_and_merge(tmp_path: Path) -> None:
+    proj = tmp_path / "web-app"
+    proj.mkdir()
+    (proj / "pyproject.toml").write_text(
+        '[tool.gitit.scripts]\nbuild = "python -c print(1)"\ndev = "python -c print(2)"\n',
+        encoding="utf-8",
+    )
+    key = normalize_project_key(proj)
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(tmp_path), mode=RootScanMode.FLAT, max_depth=1),),
+    )
+    scan = discover_workspace(cfg)
+    proj_map = {e.key: e for e in scan.projects}
+
+    r_build = RoutineDef(
+        id="build-only",
+        name="Build",
+        items=(
+            RoutineItemDef(
+                project_key=key,
+                sync_git=False,
+                launch_enabled=True,
+                launch_mode="live_output",
+                launch_scripts=(
+                    RoutineScriptStep(
+                        script_id="tool.gitit:build",
+                        label="build",
+                        expected_command=("uv", "run", "python", "-c", "print(1)"),
+                    ),
+                ),
+            ),
+        ),
+    )
+    r_dev = RoutineDef(
+        id="dev-and-old",
+        name="Dev",
+        items=(
+            RoutineItemDef(
+                project_key=key,
+                sync_git=False,
+                launch_enabled=True,
+                launch_mode="live_output",
+                launch_scripts=(
+                    RoutineScriptStep(
+                        script_id="tool.gitit:build",
+                        label="build",
+                        expected_command=("uv", "run", "python", "-c", "print(1)"),
+                    ),
+                    RoutineScriptStep(
+                        script_id="tool.gitit:dev",
+                        label="dev",
+                        expected_command=("uv", "run", "python", "-c", "print(2)"),
+                    ),
+                ),
+            ),
+        ),
+    )
+    r_combo = RoutineDef(
+        id="combo",
+        name="Combo",
+        include_routines=("build-only", "dev-and-old"),
+    )
+    cfg = WorkspaceConfig(roots=cfg.roots, routines=(r_build, r_dev, r_combo))
+
+    # Round-trip workspace.json preserves launchMode and launchScripts
+    cfg_path = tmp_path / "workspace.json"
+    save_workspace_config(cfg, cfg_path)
+    loaded, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    loaded_build = find_routine(loaded, "build-only")
+    assert loaded_build.items[0].effective_launch_mode == "live_output"
+    assert loaded_build.items[0].launch_scripts[0].script_id == "tool.gitit:build"
+
+    # Combined routine merges and deduplicates script steps in order
+    merged_items = resolve_routine_items(find_routine(loaded, "combo"), loaded)
+    assert len(merged_items) == 1
+    assert [s.script_id for s in merged_items[0].launch_scripts] == [
+        "tool.gitit:build",
+        "tool.gitit:dev",
+    ]
+    assert inspect_routine_script_alerts(find_routine(loaded, "combo"), proj_map, loaded) == ()
+
+    # Modify `build` command and remove `dev` script -> detects both updated and missing
+    (proj / "pyproject.toml").write_text(
+        '[tool.gitit.scripts]\nbuild = "python -c print(999)"\n',
+        encoding="utf-8",
+    )
+    alerts = inspect_routine_script_alerts(find_routine(loaded, "combo"), proj_map, loaded)
+    assert [(a.script_id, a.kind) for a in alerts] == [
+        ("tool.gitit:build", "updated"),
+        ("tool.gitit:dev", "missing"),
+    ]
+    resolved = resolve_routine_script_steps(merged_items[0], proj, "web-app", loaded)
+    assert len(resolved.steps) == 1
+    assert resolved.steps[0].command == ("uv", "run", "python", "-c", "print(999)")
+
+    # Refreshing snapshots updates expected_command for `build` cleanly
+    refreshed_cfg = refresh_routine_script_snapshots(loaded, "combo", proj_map)
+    after_alerts = inspect_routine_script_alerts(
+        find_routine(refreshed_cfg, "combo"),
+        proj_map,
+        refreshed_cfg,
+    )
+    assert [(a.script_id, a.kind) for a in after_alerts] == [("tool.gitit:dev", "missing")]

@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,8 +26,10 @@ from gitit.workspace import (
     ProjectEntry,
     RoutineDef,
     RoutineItemDef,
+    RoutineScriptStep,
     WorkspaceConfig,
     get_project_custom_scripts,
+    get_project_script_labels,
     get_project_script_order,
     normalize_project_key,
 )
@@ -121,6 +123,37 @@ class DevPortEntry:
     address: str
     url: str
     command_line: str = ""
+
+
+@dataclass(frozen=True)
+class RoutineScriptAlert:
+    """Drift warning when a Routine-referenced script is missing or changed on disk."""
+
+    project_key: str
+    project_name: str
+    script_id: str
+    step_label: str
+    kind: str  # "missing" | "updated"
+    expected_command: tuple[str, ...] = ()
+    current_command: tuple[str, ...] = ()
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class ResolvedRoutineStep:
+    """Concrete runnable command resolved from a project script reference."""
+
+    script_id: str
+    display_name: str
+    command: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RoutineScriptResolution:
+    """Resolved sequential script steps plus any drift alerts for one project."""
+
+    steps: tuple[ResolvedRoutineStep, ...] = ()
+    alerts: tuple[RoutineScriptAlert, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -862,6 +895,173 @@ def release_dev_port(
     return False, f"無法中止 PID {target_pid}。"
 
 
+def _merge_script_steps(
+    first: Sequence[RoutineScriptStep],
+    second: Sequence[RoutineScriptStep],
+) -> tuple[RoutineScriptStep, ...]:
+    merged: list[RoutineScriptStep] = []
+    seen: set[str] = set()
+    for st in (*first, *second):
+        if st.script_id in seen:
+            continue
+        seen.add(st.script_id)
+        merged.append(st)
+    return tuple(merged)
+
+
+def resolve_routine_script_steps(
+    item: RoutineItemDef,
+    project_dir: Path,
+    project_name: str,
+    config: WorkspaceConfig,
+) -> RoutineScriptResolution:
+    """Resolve `item.launch_scripts` against current project scripts and flag drift."""
+    if not item.launch_scripts:
+        fallback_cmd = resolve_item_launch_command(item, project_dir, config)
+        if not fallback_cmd:
+            return RoutineScriptResolution()
+        return RoutineScriptResolution(
+            steps=(
+                ResolvedRoutineStep(
+                    script_id="",
+                    display_name=" ".join(fallback_cmd),
+                    command=fallback_cmd,
+                ),
+            )
+        )
+
+    scripts = discover_project_scripts(
+        project_dir,
+        custom_scripts=get_project_custom_scripts(config, item.project_key),
+        script_order=get_project_script_order(config, item.project_key),
+        script_labels=get_project_script_labels(config, item.project_key),
+    )
+    by_id = {sc.script_id: sc for sc in scripts}
+    steps: list[ResolvedRoutineStep] = []
+    alerts: list[RoutineScriptAlert] = []
+    for ref in item.launch_scripts:
+        current = by_id.get(ref.script_id)
+        label = ref.label or ref.script_id
+        if current is None:
+            alerts.append(
+                RoutineScriptAlert(
+                    project_key=item.project_key,
+                    project_name=project_name,
+                    script_id=ref.script_id,
+                    step_label=label,
+                    kind="missing",
+                    expected_command=tuple(ref.expected_command),
+                    detail=f"找不到腳本「{label}」（{ref.script_id}）",
+                )
+            )
+            continue
+        cur_cmd = tuple(current.command)
+        exp_cmd = tuple(ref.expected_command)
+        if exp_cmd and cur_cmd != exp_cmd:
+            alerts.append(
+                RoutineScriptAlert(
+                    project_key=item.project_key,
+                    project_name=project_name,
+                    script_id=ref.script_id,
+                    step_label=current.display_name,
+                    kind="updated",
+                    expected_command=exp_cmd,
+                    current_command=cur_cmd,
+                    detail=(
+                        f"腳本「{current.display_name}」指令已變更："
+                        f"{' '.join(exp_cmd)} → {' '.join(cur_cmd)}"
+                    ),
+                )
+            )
+        steps.append(
+            ResolvedRoutineStep(
+                script_id=current.script_id,
+                display_name=current.display_name,
+                command=cur_cmd,
+            )
+        )
+    return RoutineScriptResolution(steps=tuple(steps), alerts=tuple(alerts))
+
+
+def inspect_routine_script_alerts(
+    routine: RoutineDef,
+    projects_by_key: dict[str, ProjectEntry],
+    config: WorkspaceConfig,
+) -> tuple[RoutineScriptAlert, ...]:
+    """Check every launch item in `routine` (and sub-routines) for missing/updated scripts."""
+    alerts: list[RoutineScriptAlert] = []
+    for item in resolve_routine_items(routine, config):
+        if not item.launch_enabled or not item.launch_scripts:
+            continue
+        entry = projects_by_key.get(normalize_project_key(item.project_key))
+        if entry is None or not entry.path.is_dir():
+            continue
+        res = resolve_routine_script_steps(item, entry.path, entry.name, config)
+        alerts.extend(res.alerts)
+    return tuple(alerts)
+
+
+def refresh_routine_script_snapshots(
+    config: WorkspaceConfig,
+    routine_id: str,
+    projects_by_key: dict[str, ProjectEntry],
+) -> WorkspaceConfig:
+    """Update saved `expected_command` / `label` snapshots on `routine_id` and its sub-routines."""
+    lookup = {r.id: r for r in config.routines}
+    target_ids: set[str] = set()
+
+    def _collect(rid: str) -> None:
+        if rid in target_ids:
+            return
+        r = lookup.get(rid)
+        if r is None:
+            return
+        target_ids.add(rid)
+        for sub_id in r.include_routines:
+            _collect(sub_id)
+
+    _collect(routine_id)
+    if not target_ids:
+        return config
+
+    updated_routines: list[RoutineDef] = []
+    for routine in config.routines:
+        if routine.id not in target_ids:
+            updated_routines.append(routine)
+            continue
+        new_items: list[RoutineItemDef] = []
+        for item in routine.items:
+            if not item.launch_scripts:
+                new_items.append(item)
+                continue
+            entry = projects_by_key.get(normalize_project_key(item.project_key))
+            if entry is None or not entry.path.is_dir():
+                new_items.append(item)
+                continue
+            scripts = discover_project_scripts(
+                entry.path,
+                custom_scripts=get_project_custom_scripts(config, item.project_key),
+                script_order=get_project_script_order(config, item.project_key),
+                script_labels=get_project_script_labels(config, item.project_key),
+            )
+            by_id = {sc.script_id: sc for sc in scripts}
+            new_steps = tuple(
+                RoutineScriptStep(
+                    script_id=st.script_id,
+                    label=by_id[st.script_id].display_name if st.script_id in by_id else st.label,
+                    expected_command=(
+                        tuple(by_id[st.script_id].command)
+                        if st.script_id in by_id
+                        else st.expected_command
+                    ),
+                )
+                for st in item.launch_scripts
+            )
+            new_items.append(replace(item, launch_scripts=new_steps))
+        updated_routines.append(replace(routine, items=tuple(new_items)))
+    return replace(config, routines=tuple(updated_routines))
+
+
 def resolve_routine_items(
     routine: RoutineDef,
     config: WorkspaceConfig | None = None,
@@ -897,6 +1097,8 @@ def resolve_routine_items(
                     launch_command=tuple(item.launch_command),
                     launch_in_terminal=bool(item.launch_in_terminal),
                     alive_match=item.alive_match.strip(),
+                    launch_mode=item.launch_mode,
+                    launch_scripts=tuple(item.launch_scripts),
                 )
                 order.append(key)
             else:
@@ -905,10 +1107,14 @@ def resolve_routine_items(
                     cmd = tuple(item.launch_command) or prev.launch_command
                     in_term = bool(item.launch_in_terminal)
                     alive = item.alive_match.strip() or prev.alive_match
+                    mode = item.launch_mode or prev.launch_mode
+                    scripts = _merge_script_steps(prev.launch_scripts, item.launch_scripts)
                 else:
                     cmd = prev.launch_command
                     in_term = prev.launch_in_terminal
                     alive = prev.alive_match
+                    mode = prev.launch_mode
+                    scripts = prev.launch_scripts
                 merged[key] = RoutineItemDef(
                     project_key=key,
                     sync_git=prev.sync_git or bool(item.sync_git),
@@ -916,6 +1122,8 @@ def resolve_routine_items(
                     launch_command=cmd,
                     launch_in_terminal=in_term,
                     alive_match=alive,
+                    launch_mode=mode,
+                    launch_scripts=scripts,
                 )
 
     _visit(routine)
@@ -1056,6 +1264,7 @@ def run_routine(
     config: WorkspaceConfig,
     *,
     include_sync: bool = True,
+    skip_live_output: bool = False,
     pids_path: Path | None = None,
     git_factory: Callable[[Path], GitClient] = GitClient,
     terminal_runner: Callable[[Path, list[str]], tuple[bool, str | None]] | None = None,
@@ -1071,7 +1280,12 @@ def run_routine(
     )
 
     resolved_items = resolve_routine_items(routine, config)
-    launch_items = [item for item in resolved_items if item.launch_enabled]
+    launch_items = [
+        item
+        for item in resolved_items
+        if item.launch_enabled
+        and not (skip_live_output and item.effective_launch_mode == "live_output")
+    ]
     if not launch_items:
         return RoutineRunReport(
             routine_id=routine.id,
@@ -1097,7 +1311,21 @@ def run_routine(
             )
             continue
 
-        cmd = resolve_item_launch_command(item, entry.path, config)
+        if item.launch_scripts:
+            resolution = resolve_routine_script_steps(item, entry.path, entry.name, config)
+            if not resolution.steps:
+                launches.append(
+                    RoutineLaunchItemResult(
+                        project_key=entry.key,
+                        project_name=entry.name,
+                        status="script_missing",
+                        detail="；".join(a.detail for a in resolution.alerts) or "指定的腳本不存在",
+                    )
+                )
+                continue
+            cmd = resolution.steps[0].command
+        else:
+            cmd = resolve_item_launch_command(item, entry.path, config)
         if not cmd:
             launches.append(
                 RoutineLaunchItemResult(

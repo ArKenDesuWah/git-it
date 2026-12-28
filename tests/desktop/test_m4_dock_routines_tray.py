@@ -184,3 +184,175 @@ def test_opt_in_system_tray_hide_restore_and_explicit_quit(
     # Explicit request_quit shuts down tray and exits cleanly
     w_tray.request_quit()
     assert w_tray.is_tray_mode_active is False
+
+
+def test_routine_script_steps_live_output_sequential_and_drift_alerts(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from gitit.workspace import (
+        CustomScriptDef,
+        discover_workspace,
+        load_workspace_config,
+        set_project_custom_scripts,
+    )
+
+    ws = tmp_path / "ws"
+    p_one = ws / "cat" / "app-one"
+    p_two = ws / "cat" / "app-two"
+    p_one.mkdir(parents=True)
+    p_two.mkdir(parents=True)
+    (p_one / "pyproject.toml").write_text('[project]\nname = "app-one"\n', encoding="utf-8")
+    (p_two / "pyproject.toml").write_text('[project]\nname = "app-two"\n', encoding="utf-8")
+
+    k_one, k_two = normalize_project_key(p_one), normalize_project_key(p_two)
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws), mode=RootScanMode.CATEGORIZED),),
+        appearance=AppearanceConfig(refresh_on_focus=False, sync_portfolio_on_startup=False),
+    )
+    cfg = set_project_custom_scripts(
+        cfg,
+        k_one,
+        [
+            CustomScriptDef(name="build", command=(sys.executable, "-c", "print('BUILD_ONE')")),
+            CustomScriptDef(
+                name="dev",
+                command=(
+                    sys.executable,
+                    "-c",
+                    "import time;print('DEV_ONE',flush=True);time.sleep(30)",
+                ),
+            ),
+        ],
+    )
+    cfg = set_project_custom_scripts(
+        cfg,
+        k_two,
+        [
+            CustomScriptDef(name="build", command=(sys.executable, "-c", "print('BUILD_TWO')")),
+            CustomScriptDef(
+                name="dev",
+                command=(
+                    sys.executable,
+                    "-c",
+                    "import time;print('DEV_TWO',flush=True);time.sleep(30)",
+                ),
+            ),
+        ],
+    )
+    scan = discover_workspace(cfg)
+
+    dlg = RoutineEditorDialog(cfg, scan.projects)
+    qtbot.addWidget(dlg)
+    dlg.create_routine("Dual Dev")
+    assert dlg.set_project_open(
+        k_one,
+        True,
+        launch_mode="live_output",
+        script_ids=["custom:build", "custom:dev"],
+    )
+    assert dlg.set_project_open(
+        k_two,
+        True,
+        launch_mode="live_output",
+        script_ids=["custom:build", "custom:dev"],
+    )
+    routines = dlg.result_routines()
+
+    alert_calls: list[list[tuple[str, str]]] = []
+    alert_decisions: list[str] = ["cancel", "update_and_run"]
+    cfg_path = tmp_path / "workspace.json"
+    window = DevManagerWindow(
+        config=WorkspaceConfig(
+            roots=cfg.roots,
+            appearance=cfg.appearance,
+            project_overrides=cfg.project_overrides,
+            routines=routines,
+        ),
+        config_path=cfg_path,
+        confirm_routine_alerts=lambda alerts: (
+            alert_calls.append([(a.script_id, a.kind) for a in alerts]),
+            alert_decisions.pop(0),
+        )[1],
+    )
+    qtbot.addWidget(window)
+    window.show()
+    try:
+        # 1. Run routine -> BOTH projects execute build THEN dev inside their own Live Output
+        assert window.run_routine_by_id("dual-dev", include_sync=False) is True
+        qtbot.waitUntil(
+            lambda: (
+                k_one in window.scripts_env_view._sessions
+                and k_two in window.scripts_env_view._sessions
+                and "BUILD_ONE" in window.scripts_env_view._sessions[k_one].viewer.toPlainText()
+                and "DEV_ONE" in window.scripts_env_view._sessions[k_one].viewer.toPlainText()
+                and "BUILD_TWO" in window.scripts_env_view._sessions[k_two].viewer.toPlainText()
+                and "DEV_TWO" in window.scripts_env_view._sessions[k_two].viewer.toPlainText()
+            ),
+            timeout=10000,
+        )
+        assert len(window.scripts_env_view.running_inline_sessions()) == 2
+        assert window.running_alert_btn.isVisible() is True
+        assert "2 個 Live Output" in window.running_alert_btn.text()
+
+        # Stop both sessions
+        assert window.scripts_env_view.stop_all_processes() == 2
+
+        # 2. Modify app-one build to fail (must abort dev step) and remove dev from app-two
+        window._config = set_project_custom_scripts(
+            window._config,
+            k_one,
+            [
+                CustomScriptDef(
+                    name="build",
+                    command=(
+                        sys.executable,
+                        "-c",
+                        "import sys;print('FAIL_ONE',flush=True);sys.exit(3)",
+                    ),
+                ),
+                CustomScriptDef(
+                    name="dev",
+                    command=(sys.executable, "-c", "print('SHOULD_NOT_RUN',flush=True)"),
+                ),
+            ],
+        )
+        window._config = set_project_custom_scripts(
+            window._config,
+            k_two,
+            [
+                CustomScriptDef(
+                    name="build",
+                    command=(sys.executable, "-c", "print('BUILD_TWO_ONLY',flush=True)"),
+                ),
+            ],
+        )
+
+        # First run with alerts -> cancelled
+        assert window.run_routine_by_id("dual-dev", include_sync=False) is False
+        assert len(alert_calls) == 1
+        assert ("custom:build", "updated") in alert_calls[0]
+        assert ("custom:dev", "missing") in alert_calls[0]
+
+        # Second run -> update_and_run refreshes snapshot in workspace.json and runs valid steps
+        assert window.run_routine_by_id("dual-dev", include_sync=False) is True
+        qtbot.waitUntil(
+            lambda: (
+                "FAIL_ONE" in window.scripts_env_view._sessions[k_one].viewer.toPlainText()
+                and "已中止後續 1 個步驟"
+                in window.scripts_env_view._sessions[k_one].viewer.toPlainText()
+                and "BUILD_TWO_ONLY"
+                in window.scripts_env_view._sessions[k_two].viewer.toPlainText()
+            ),
+            timeout=10000,
+        )
+        assert "SHOULD_NOT_RUN" not in window.scripts_env_view._sessions[k_one].viewer.toPlainText()
+
+        saved_cfg, _ = load_workspace_config(cfg_path)
+        one_item = next(it for it in saved_cfg.routines[0].items if it.project_key == k_one)
+        assert "sys.exit(3)" in " ".join(one_item.launch_scripts[0].expected_command)
+    finally:
+        window.scripts_env_view.stop_all_processes()
+        window.request_quit()
