@@ -6,8 +6,9 @@ import contextlib
 import fnmatch
 import json
 import os
+import re
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 from gitit.git_ops import RepoSummary
 
 WORKSPACE_SCHEMA_VERSION = 1
+FOLDER_PIN_PREFIX = "folder:"
 DEFAULT_CATEGORY = "General"
 DEFAULT_EXCLUDE_PATTERNS: tuple[str, ...] = (
     ".*",
@@ -41,6 +43,15 @@ DEFAULT_CMD_COMMAND: tuple[str, ...] = ("cmd.exe", "/k")
 DEFAULT_PWSH_COMMAND: tuple[str, ...] = DEFAULT_TERMINAL_FALLBACK
 DEFAULT_PWSH_FALLBACK: tuple[str, ...] = ("powershell.exe", "-NoExit")
 MAX_RECENT_PROJECTS = 20
+MIN_TEXT_ZOOM = 60
+MAX_TEXT_ZOOM = 240
+DEFAULT_TEXT_ZOOM = 100
+TEXT_ZOOM_STEP = 10
+
+
+def clamp_text_zoom(percent: int) -> int:
+    """Clamp editor/reader zoom percentage to the supported safe range."""
+    return max(MIN_TEXT_ZOOM, min(MAX_TEXT_ZOOM, int(percent)))
 
 
 class TerminalProfile(StrEnum):
@@ -94,11 +105,17 @@ class CustomScriptDef:
 class ProjectOverride:
     """Non-destructive per-project UI overrides (never moves files on disk)."""
 
+    display_name: str | None = None
     category: str | None = None
     pinned: bool = False
     hidden: bool = False
+    custom_icon: str | None = None
     custom_scripts: tuple[CustomScriptDef, ...] = ()
     script_order: tuple[str, ...] = ()
+    script_labels: tuple[tuple[str, str], ...] = ()
+    script_prefer_terminal: tuple[tuple[str, bool], ...] = ()
+    last_launch_script_id: str | None = None
+    last_launch_in_terminal: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,12 +133,46 @@ class ToolsConfig:
 
 @dataclass(frozen=True)
 class AppearanceConfig:
-    """Theme and refresh behavior settings."""
+    """Theme, refresh, and opt-in system tray behavior settings."""
 
-    active_theme_id: str = "workbench-dark"
+    active_theme_id: str = "twilight-forge"
     external_theme_pack_path: str | None = None
     refresh_on_focus: bool = True
     sync_portfolio_on_startup: bool = False
+    close_to_tray: bool = False
+
+
+@dataclass(frozen=True)
+class RoutineItemDef:
+    """Single project entry inside a named Application Dock Routine."""
+
+    project_key: str
+    sync_git: bool = True
+    launch_enabled: bool = False
+    launch_command: tuple[str, ...] = ()
+    launch_in_terminal: bool = False
+    alive_match: str = ""
+
+
+@dataclass(frozen=True)
+class RoutineDef:
+    """Named batch workflow grouping project syncs, app launches, and sub-routines."""
+
+    id: str
+    name: str
+    items: tuple[RoutineItemDef, ...] = ()
+    include_routines: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ProjectFolderDef:
+    """Virtual App-Dock folder grouping multiple projects without moving files on disk."""
+
+    id: str
+    name: str
+    project_keys: tuple[str, ...] = ()
+    category: str | None = None
+    pinned: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,6 +183,7 @@ class UiState:
     collapsed_categories: tuple[str, ...] = ()
     recent_projects: tuple[str, ...] = ()
     pinned_order: tuple[str, ...] = ()
+    text_zoom_percent: int = DEFAULT_TEXT_ZOOM
 
 
 @dataclass(frozen=True)
@@ -145,6 +197,8 @@ class WorkspaceConfig:
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     appearance: AppearanceConfig = field(default_factory=AppearanceConfig)
     ui_state: UiState = field(default_factory=UiState)
+    routines: tuple[RoutineDef, ...] = ()
+    folders: tuple[ProjectFolderDef, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -352,6 +406,28 @@ def record_recent_project(
     return replace(config, ui_state=replace(config.ui_state, recent_projects=updated))
 
 
+def make_folder_pin_token(folder_id: str) -> str:
+    """Return the canonical `pinned_order` token for a virtual project folder."""
+    return f"{FOLDER_PIN_PREFIX}{folder_id.strip()}"
+
+
+def parse_folder_pin_token(token: str) -> str | None:
+    """Extract folder id from a `folder:<id>` pin token, or return None for project keys."""
+    clean = token.strip()
+    if clean.casefold().startswith(FOLDER_PIN_PREFIX):
+        folder_id = clean[len(FOLDER_PIN_PREFIX) :].strip()
+        return folder_id or None
+    return None
+
+
+def normalize_pinned_token(raw: str) -> str:
+    """Normalize either a `folder:<id>` pin token or a filesystem project path key."""
+    folder_id = parse_folder_pin_token(raw)
+    if folder_id is not None:
+        return make_folder_pin_token(folder_id)
+    return normalize_project_key(raw)
+
+
 def set_project_pinned(
     config: WorkspaceConfig,
     project_key: str,
@@ -365,7 +441,7 @@ def set_project_pinned(
 
     deduped = list(
         dict.fromkeys(
-            normalize_project_key(item) for item in config.ui_state.pinned_order if item.strip()
+            normalize_pinned_token(item) for item in config.ui_state.pinned_order if item.strip()
         )
     )
     if pinned:
@@ -385,24 +461,37 @@ def reorder_pinned_projects(
     config: WorkspaceConfig,
     ordered_keys: Sequence[str],
 ) -> WorkspaceConfig:
-    """Persist custom display order for pinned projects without losing hidden/offline pins."""
+    """Persist custom display order for pinned projects and pinned folders."""
     seen: set[str] = set()
     merged: list[str] = []
     for raw in ordered_keys:
         if not raw.strip():
             continue
-        key = normalize_project_key(raw)
-        if key not in seen:
-            seen.add(key)
-            merged.append(key)
+        token = normalize_pinned_token(raw)
+        if token not in seen:
+            seen.add(token)
+            merged.append(token)
 
+    pinned_folder_tokens = {make_folder_pin_token(f.id) for f in config.folders if f.pinned}
     for raw in config.ui_state.pinned_order:
         if not raw.strip():
             continue
-        key = normalize_project_key(raw)
-        if key not in seen and config.project_overrides.get(key, ProjectOverride()).pinned:
-            seen.add(key)
-            merged.append(key)
+        token = normalize_pinned_token(raw)
+        if token in seen:
+            continue
+        if token in pinned_folder_tokens or (
+            parse_folder_pin_token(token) is None
+            and config.project_overrides.get(token, ProjectOverride()).pinned
+        ):
+            seen.add(token)
+            merged.append(token)
+
+    for folder in config.folders:
+        if folder.pinned:
+            f_token = make_folder_pin_token(folder.id)
+            if f_token not in seen:
+                seen.add(f_token)
+                merged.append(f_token)
 
     for raw_key, ov in sorted(config.project_overrides.items()):
         key = normalize_project_key(raw_key)
@@ -414,6 +503,338 @@ def reorder_pinned_projects(
         config,
         ui_state=replace(config.ui_state, pinned_order=tuple(merged)),
     )
+
+
+def slugify_folder_id(name: str, existing_ids: Collection[str] = ()) -> str:
+    """Build a unique slug id for a virtual project folder."""
+    lowered = name.strip().casefold()
+    base = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-") or "folder"
+    if base not in existing_ids:
+        return base
+    suffix = 2
+    while f"{base}-{suffix}" in existing_ids:
+        suffix += 1
+    return f"{base}-{suffix}"
+
+
+def suggest_folder_name(project_names: Sequence[str]) -> str:
+    """Suggest a sensible folder name from shared prefix tokens of project names."""
+    cleaned = [n.strip() for n in project_names if n.strip()]
+    if not cleaned:
+        return "New Folder"
+    if len(cleaned) == 1:
+        return f"{cleaned[0]} Group"
+    split_names = [[tok for tok in re.split(r"[-_\s.]+", n) if tok] for n in cleaned]
+    shared: list[str] = []
+    min_len = min((len(parts) for parts in split_names), default=0)
+    for idx in range(min_len):
+        first = split_names[0][idx]
+        if all(parts[idx].casefold() == first.casefold() for parts in split_names[1:]):
+            shared.append(first)
+        else:
+            break
+    if shared:
+        return "-".join(shared)
+    return f"{cleaned[0]} Group"
+
+
+def get_project_folder(
+    config: WorkspaceConfig,
+    project_key: str,
+) -> ProjectFolderDef | None:
+    """Return the virtual folder containing `project_key`, if any."""
+    target = normalize_project_key(project_key)
+    for folder in config.folders:
+        if target in folder.project_keys:
+            return folder
+    return None
+
+
+def create_project_folder(
+    config: WorkspaceConfig,
+    name: str,
+    project_keys: Sequence[str] = (),
+    *,
+    category: str | None = None,
+    pinned: bool | None = None,
+) -> tuple[WorkspaceConfig, ProjectFolderDef]:
+    """Create a virtual folder, enforcing single-folder membership and optional auto-pin."""
+    clean_name = name.strip() or suggest_folder_name(list(project_keys))
+    norm_keys = tuple(
+        dict.fromkeys(normalize_project_key(k) for k in project_keys if str(k).strip())
+    )
+    move_set = set(norm_keys)
+
+    updated_folders = [
+        replace(f, project_keys=tuple(k for k in f.project_keys if k not in move_set))
+        for f in config.folders
+    ]
+    existing_ids = {f.id for f in updated_folders}
+    folder_id = slugify_folder_id(clean_name, existing_ids)
+
+    resolved_pinned = (
+        bool(pinned)
+        if pinned is not None
+        else any(config.project_overrides.get(k, ProjectOverride()).pinned for k in norm_keys)
+    )
+    clean_cat = category.strip() if isinstance(category, str) and category.strip() else None
+    new_folder = ProjectFolderDef(
+        id=folder_id,
+        name=clean_name,
+        project_keys=norm_keys,
+        category=clean_cat,
+        pinned=resolved_pinned,
+    )
+    updated_folders.append(new_folder)
+
+    pinned_order = list(
+        dict.fromkeys(
+            normalize_pinned_token(item) for item in config.ui_state.pinned_order if item.strip()
+        )
+    )
+    if resolved_pinned:
+        folder_token = make_folder_pin_token(folder_id)
+        positions = [pinned_order.index(k) for k in norm_keys if k in pinned_order]
+        if positions:
+            pinned_order.insert(min(positions), folder_token)
+        elif folder_token not in pinned_order:
+            pinned_order.append(folder_token)
+
+    next_cfg = replace(
+        config,
+        folders=tuple(updated_folders),
+        ui_state=replace(config.ui_state, pinned_order=tuple(pinned_order)),
+    )
+    return next_cfg, new_folder
+
+
+def rename_project_folder(
+    config: WorkspaceConfig,
+    folder_id: str,
+    new_name: str,
+) -> WorkspaceConfig:
+    """Rename a virtual folder without changing its id or membership."""
+    clean = new_name.strip()
+    if not clean:
+        return config
+    updated = tuple(replace(f, name=clean) if f.id == folder_id else f for f in config.folders)
+    return replace(config, folders=updated)
+
+
+def delete_project_folder(
+    config: WorkspaceConfig,
+    folder_id: str,
+) -> WorkspaceConfig:
+    """Dissolve a virtual folder while keeping all member projects intact."""
+    folder_token = make_folder_pin_token(folder_id)
+    remaining_folders = tuple(f for f in config.folders if f.id != folder_id)
+    remaining_pins = tuple(
+        item
+        for item in config.ui_state.pinned_order
+        if normalize_pinned_token(item) != folder_token
+    )
+    return replace(
+        config,
+        folders=remaining_folders,
+        ui_state=replace(config.ui_state, pinned_order=remaining_pins),
+    )
+
+
+def assign_project_to_folder(
+    config: WorkspaceConfig,
+    project_key: str,
+    folder_id: str | None,
+) -> WorkspaceConfig:
+    """Move `project_key` into `folder_id` (or remove from any folder when `folder_id` is None)."""
+    target_key = normalize_project_key(project_key)
+    updated: list[ProjectFolderDef] = []
+    for folder in config.folders:
+        members = tuple(k for k in folder.project_keys if k != target_key)
+        if folder_id is not None and folder.id == folder_id:
+            members = (*members, target_key)
+        updated.append(replace(folder, project_keys=members))
+    return replace(config, folders=tuple(updated))
+
+
+def reorder_folder_projects(
+    config: WorkspaceConfig,
+    folder_id: str,
+    ordered_keys: Sequence[str],
+) -> WorkspaceConfig:
+    """Persist custom display order for member projects inside a virtual folder."""
+    updated: list[ProjectFolderDef] = []
+    for folder in config.folders:
+        if folder.id != folder_id:
+            updated.append(folder)
+            continue
+        member_set = set(folder.project_keys)
+        reordered: list[str] = []
+        seen: set[str] = set()
+        for raw in ordered_keys:
+            if not raw.strip():
+                continue
+            key = normalize_project_key(raw)
+            if key in member_set and key not in seen:
+                seen.add(key)
+                reordered.append(key)
+        for key in folder.project_keys:
+            if key not in seen:
+                seen.add(key)
+                reordered.append(key)
+        updated.append(replace(folder, project_keys=tuple(reordered)))
+    return replace(config, folders=tuple(updated))
+
+
+def set_folder_pinned(
+    config: WorkspaceConfig,
+    folder_id: str,
+    pinned: bool,
+) -> WorkspaceConfig:
+    """Pin or unpin a virtual folder in `ui_state.pinned_order`."""
+    if not any(f.id == folder_id for f in config.folders):
+        return config
+    updated = tuple(replace(f, pinned=pinned) if f.id == folder_id else f for f in config.folders)
+    folder_token = make_folder_pin_token(folder_id)
+    deduped = list(
+        dict.fromkeys(
+            normalize_pinned_token(item) for item in config.ui_state.pinned_order if item.strip()
+        )
+    )
+    if pinned:
+        if folder_token not in deduped:
+            deduped.append(folder_token)
+    else:
+        deduped = [item for item in deduped if item != folder_token]
+    return replace(
+        config,
+        folders=updated,
+        ui_state=replace(config.ui_state, pinned_order=tuple(deduped)),
+    )
+
+
+def set_folder_category(
+    config: WorkspaceConfig,
+    folder_id: str,
+    category: str | None,
+) -> WorkspaceConfig:
+    """Assign a display category to a virtual folder."""
+    clean_cat = category.strip() if isinstance(category, str) and category.strip() else None
+    updated = tuple(
+        replace(f, category=clean_cat) if f.id == folder_id else f for f in config.folders
+    )
+    return replace(config, folders=updated)
+
+
+def assign_projects_to_folder(
+    config: WorkspaceConfig,
+    project_keys: Sequence[str],
+    folder_id: str | None,
+) -> WorkspaceConfig:
+    """Atomically move multiple projects into `folder_id` (or out of all folders if None)."""
+    norm_keys = list(
+        dict.fromkeys(normalize_project_key(k) for k in project_keys if str(k).strip())
+    )
+    if not norm_keys:
+        return config
+    move_set = set(norm_keys)
+    updated: list[ProjectFolderDef] = []
+    for folder in config.folders:
+        members = [k for k in folder.project_keys if k not in move_set]
+        if folder_id is not None and folder.id == folder_id:
+            members.extend(norm_keys)
+        updated.append(replace(folder, project_keys=tuple(members)))
+    return replace(config, folders=tuple(updated))
+
+
+def set_items_pinned(
+    config: WorkspaceConfig,
+    item_tokens: Sequence[str],
+    pinned: bool,
+) -> WorkspaceConfig:
+    """Atomically pin or unpin a mixed batch of project keys and `folder:<id>` tokens."""
+    norm_tokens = list(dict.fromkeys(normalize_pinned_token(t) for t in item_tokens if t.strip()))
+    if not norm_tokens:
+        return config
+
+    overrides = dict(config.project_overrides)
+    folder_targets: set[str] = set()
+    for tok in norm_tokens:
+        fid = parse_folder_pin_token(tok)
+        if fid is not None:
+            folder_targets.add(fid)
+        else:
+            existing = overrides.get(tok, ProjectOverride())
+            overrides[tok] = replace(existing, pinned=pinned)
+
+    updated_folders = (
+        tuple(replace(f, pinned=pinned) if f.id in folder_targets else f for f in config.folders)
+        if folder_targets
+        else config.folders
+    )
+
+    pinned_order = list(
+        dict.fromkeys(
+            normalize_pinned_token(item) for item in config.ui_state.pinned_order if item.strip()
+        )
+    )
+    if pinned:
+        for tok in norm_tokens:
+            if tok not in pinned_order:
+                pinned_order.append(tok)
+    else:
+        remove_set = set(norm_tokens)
+        pinned_order = [item for item in pinned_order if item not in remove_set]
+
+    return replace(
+        config,
+        project_overrides=overrides,
+        folders=updated_folders,
+        ui_state=replace(config.ui_state, pinned_order=tuple(pinned_order)),
+    )
+
+
+def set_projects_category(
+    config: WorkspaceConfig,
+    project_keys: Sequence[str],
+    category: str,
+) -> WorkspaceConfig:
+    """Atomically assign a category override to multiple projects."""
+    clean_cat = category.strip()
+    norm_keys = list(
+        dict.fromkeys(normalize_project_key(k) for k in project_keys if str(k).strip())
+    )
+    if not clean_cat or not norm_keys:
+        return config
+
+    overrides = dict(config.project_overrides)
+    for key in norm_keys:
+        existing = overrides.get(key, ProjectOverride())
+        overrides[key] = replace(existing, category=clean_cat)
+
+    cats = list(config.categories)
+    if not any(c.label == clean_cat for c in cats):
+        cats.append(CategoryDef(id=clean_cat, label=clean_cat, order=len(cats)))
+
+    return replace(config, categories=tuple(cats), project_overrides=overrides)
+
+
+def set_projects_hidden(
+    config: WorkspaceConfig,
+    project_keys: Sequence[str],
+    hidden: bool = True,
+) -> WorkspaceConfig:
+    """Atomically hide or unhide multiple projects from the library view."""
+    norm_keys = list(
+        dict.fromkeys(normalize_project_key(k) for k in project_keys if str(k).strip())
+    )
+    if not norm_keys:
+        return config
+
+    overrides = dict(config.project_overrides)
+    for key in norm_keys:
+        existing = overrides.get(key, ProjectOverride())
+        overrides[key] = replace(existing, hidden=hidden)
+    return replace(config, project_overrides=overrides)
 
 
 def get_project_custom_scripts(
@@ -448,6 +869,30 @@ def set_project_custom_scripts(
     return replace(config, project_overrides=overrides)
 
 
+def get_project_custom_icon(
+    config: WorkspaceConfig,
+    project_key: str,
+) -> str | None:
+    """Return user-overridden local icon path for a project, if configured."""
+    key = normalize_project_key(project_key)
+    ov = config.project_overrides.get(key)
+    return ov.custom_icon if ov is not None else None
+
+
+def set_project_custom_icon(
+    config: WorkspaceConfig,
+    project_key: str,
+    icon_path: str | None,
+) -> WorkspaceConfig:
+    """Set or clear a per-project custom icon override without modifying project files."""
+    key = normalize_project_key(project_key)
+    clean_icon = icon_path.strip() if isinstance(icon_path, str) and icon_path.strip() else None
+    overrides = dict(config.project_overrides)
+    existing = overrides.get(key, ProjectOverride())
+    overrides[key] = replace(existing, custom_icon=clean_icon)
+    return replace(config, project_overrides=overrides)
+
+
 def get_project_script_order(
     config: WorkspaceConfig,
     project_key: str,
@@ -470,6 +915,187 @@ def set_project_script_order(
     existing = overrides.get(key, ProjectOverride())
     overrides[key] = replace(existing, script_order=deduped)
     return replace(config, project_overrides=overrides)
+
+
+def get_project_display_name(
+    config: WorkspaceConfig,
+    project_key: str,
+) -> str | None:
+    """Return user-customized display name for a project, if configured."""
+    key = normalize_project_key(project_key)
+    ov = config.project_overrides.get(key)
+    return ov.display_name if ov is not None else None
+
+
+def set_project_display_name(
+    config: WorkspaceConfig,
+    project_key: str,
+    display_name: str | None,
+) -> WorkspaceConfig:
+    """Set or clear a per-project display name override without renaming disk folders."""
+    key = normalize_project_key(project_key)
+    clean_name = (
+        display_name.strip() if isinstance(display_name, str) and display_name.strip() else None
+    )
+    overrides = dict(config.project_overrides)
+    existing = overrides.get(key, ProjectOverride())
+    overrides[key] = replace(existing, display_name=clean_name)
+    return replace(config, project_overrides=overrides)
+
+
+def get_project_script_labels(
+    config: WorkspaceConfig,
+    project_key: str,
+) -> dict[str, str]:
+    """Return mapping of `script_id -> custom display label` for a project."""
+    key = normalize_project_key(project_key)
+    ov = config.project_overrides.get(key)
+    return dict(ov.script_labels) if ov is not None else {}
+
+
+def set_project_script_label(
+    config: WorkspaceConfig,
+    project_key: str,
+    script_id: str,
+    label: str | None,
+) -> WorkspaceConfig:
+    """Set or clear a custom display label for a single script id."""
+    clean_id = script_id.strip()
+    if not clean_id:
+        return config
+    key = normalize_project_key(project_key)
+    overrides = dict(config.project_overrides)
+    existing = overrides.get(key, ProjectOverride())
+    labels = dict(existing.script_labels)
+    clean_label = label.strip() if isinstance(label, str) and label.strip() else None
+    if clean_label is None:
+        labels.pop(clean_id, None)
+    else:
+        labels[clean_id] = clean_label
+    overrides[key] = replace(existing, script_labels=tuple(sorted(labels.items())))
+    return replace(config, project_overrides=overrides)
+
+
+def get_project_script_prefer_terminal(
+    config: WorkspaceConfig,
+    project_key: str,
+) -> dict[str, bool]:
+    """Return mapping of `script_id -> prefer_terminal` highlight overrides for a project."""
+    key = normalize_project_key(project_key)
+    ov = config.project_overrides.get(key)
+    return dict(ov.script_prefer_terminal) if ov is not None else {}
+
+
+def set_project_script_prefer_terminal(
+    config: WorkspaceConfig,
+    project_key: str,
+    script_id: str,
+    prefer_terminal: bool | None,
+) -> WorkspaceConfig:
+    """Set or clear whether `script_id` highlights `↗ Terminal` over `▶ Run`."""
+    clean_id = script_id.strip()
+    if not clean_id:
+        return config
+    key = normalize_project_key(project_key)
+    overrides = dict(config.project_overrides)
+    existing = overrides.get(key, ProjectOverride())
+    prefs = dict(existing.script_prefer_terminal)
+    if prefer_terminal is None:
+        prefs.pop(clean_id, None)
+    else:
+        prefs[clean_id] = bool(prefer_terminal)
+    overrides[key] = replace(existing, script_prefer_terminal=tuple(sorted(prefs.items())))
+    return replace(config, project_overrides=overrides)
+
+
+def get_project_launch_pref(
+    config: WorkspaceConfig,
+    project_key: str,
+) -> tuple[str | None, bool]:
+    """Return `(script_id, in_terminal)` remembered for the Hero LAUNCH button."""
+    key = normalize_project_key(project_key)
+    ov = config.project_overrides.get(key)
+    if ov is None:
+        return None, False
+    return ov.last_launch_script_id, bool(ov.last_launch_in_terminal)
+
+
+def set_project_launch_pref(
+    config: WorkspaceConfig,
+    project_key: str,
+    *,
+    script_id: str | None,
+    in_terminal: bool = False,
+) -> WorkspaceConfig:
+    """Persist the last selected Hero LAUNCH target and mode for a project."""
+    key = normalize_project_key(project_key)
+    clean_id = script_id.strip() if isinstance(script_id, str) and script_id.strip() else None
+    overrides = dict(config.project_overrides)
+    existing = overrides.get(key, ProjectOverride())
+    overrides[key] = replace(
+        existing,
+        last_launch_script_id=clean_id,
+        last_launch_in_terminal=bool(in_terminal),
+    )
+    return replace(config, project_overrides=overrides)
+
+
+def slugify_routine_id(name: str) -> str:
+    """Convert a human-readable routine name into a stable CLI-friendly slug."""
+    lowered = name.strip().casefold()
+    slug = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
+    return slug or "routine"
+
+
+def find_routine(config: WorkspaceConfig, query: str) -> RoutineDef | None:
+    """Match a routine by exact id first, then case-insensitive display name."""
+    clean = query.strip()
+    if not clean:
+        return None
+    for routine in config.routines:
+        if routine.id == clean:
+            return routine
+    lowered = clean.casefold()
+    for routine in config.routines:
+        if routine.id.casefold() == lowered or routine.name.casefold() == lowered:
+            return routine
+    return None
+
+
+def upsert_routine(config: WorkspaceConfig, routine: RoutineDef) -> WorkspaceConfig:
+    """Insert or replace a named RoutineDef by id."""
+    items = list(config.routines)
+    for idx, existing in enumerate(items):
+        if existing.id == routine.id:
+            items[idx] = routine
+            return replace(config, routines=tuple(items))
+    items.append(routine)
+    return replace(config, routines=tuple(items))
+
+
+def delete_routine(config: WorkspaceConfig, routine_id: str) -> WorkspaceConfig:
+    """Remove a RoutineDef matching `routine_id` and prune dangling sub-routine links."""
+    remaining = tuple(
+        replace(
+            r,
+            include_routines=tuple(ref for ref in r.include_routines if ref != routine_id),
+        )
+        for r in config.routines
+        if r.id != routine_id
+    )
+    return replace(config, routines=remaining)
+
+
+def get_running_pids_path(
+    config_path: Path | None = None,
+    *,
+    home: Path | None = None,
+) -> Path:
+    """Return local path storing PIDs spawned by gitit's Application Dock."""
+    base_dir = (
+        config_path.parent if config_path is not None else get_workspace_config_path(home).parent
+    )
+    return base_dir / "running_pids.json"
 
 
 def _sort_projects(entries: Sequence[ProjectEntry], config: WorkspaceConfig) -> list[ProjectEntry]:
@@ -515,6 +1141,7 @@ def apply_config_to_projects(
         category = override.category or entry.detected_category or DEFAULT_CATEGORY
         candidate = replace(
             entry,
+            name=override.display_name or entry.path.name,
             category=category,
             pinned=override.pinned,
             hidden=override.hidden,
@@ -593,7 +1220,7 @@ def discover_workspace(
             category = override.category or detected_cat or DEFAULT_CATEGORY
             discovered[key] = ProjectEntry(
                 path=proj_path,
-                name=proj_path.name,
+                name=override.display_name or proj_path.name,
                 category=category,
                 detected_category=detected_cat,
                 stack_tags=detect_stack_tags(proj_path),
@@ -617,7 +1244,7 @@ def discover_workspace(
         category = override.category or DEFAULT_CATEGORY
         discovered[key] = ProjectEntry(
             path=manual_path,
-            name=manual_path.name,
+            name=override.display_name or manual_path.name,
             category=category,
             detected_category=DEFAULT_CATEGORY,
             stack_tags=detect_stack_tags(manual_path),
@@ -721,12 +1348,49 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
                                 prefer_terminal=bool(s_item.get("preferTerminal", False)),
                             )
                         )
+            raw_icon = item.get("customIcon")
+            clean_icon = (
+                str(raw_icon).strip() if isinstance(raw_icon, str) and raw_icon.strip() else None
+            )
+            raw_display_name = item.get("displayName")
+            clean_display_name = (
+                str(raw_display_name).strip()
+                if isinstance(raw_display_name, str) and raw_display_name.strip()
+                else None
+            )
+            raw_labels = item.get("scriptLabels")
+            script_labels_map: dict[str, str] = {}
+            if isinstance(raw_labels, dict):
+                for s_id, s_label in raw_labels.items():
+                    clean_sid = str(s_id).strip()
+                    clean_lbl = str(s_label).strip() if isinstance(s_label, str) else ""
+                    if clean_sid and clean_lbl:
+                        script_labels_map[clean_sid] = clean_lbl
+            raw_prefer_term = item.get("scriptPreferTerminal")
+            script_prefer_term_map: dict[str, bool] = {}
+            if isinstance(raw_prefer_term, dict):
+                for s_id, s_flag in raw_prefer_term.items():
+                    clean_sid = str(s_id).strip()
+                    if clean_sid and isinstance(s_flag, bool):
+                        script_prefer_term_map[clean_sid] = s_flag
+            raw_launch_id = item.get("lastLaunchScriptId")
+            clean_launch_id = (
+                str(raw_launch_id).strip()
+                if isinstance(raw_launch_id, str) and raw_launch_id.strip()
+                else None
+            )
             overrides[key] = ProjectOverride(
+                display_name=clean_display_name,
                 category=clean_cat,
                 pinned=bool(item.get("pinned", False)),
                 hidden=bool(item.get("hidden", False)),
+                custom_icon=clean_icon,
                 custom_scripts=tuple(custom_scripts),
                 script_order=_str_list_allow_empty(item.get("scriptOrder"), ()),
+                script_labels=tuple(sorted(script_labels_map.items())),
+                script_prefer_terminal=tuple(sorted(script_prefer_term_map.items())),
+                last_launch_script_id=clean_launch_id,
+                last_launch_in_terminal=bool(item.get("lastLaunchInTerminal", False)),
             )
 
     raw_tools = data.get("tools") if isinstance(data.get("tools"), dict) else {}
@@ -748,28 +1412,137 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
     raw_app = data.get("appearance") if isinstance(data.get("appearance"), dict) else {}
     ext_pack = raw_app.get("externalThemePackPath")
     clean_pack = str(ext_pack).strip() if isinstance(ext_pack, str) and ext_pack.strip() else None
+    raw_theme_id = raw_app.get("activeThemeId")
+    clean_theme_id = (
+        str(raw_theme_id).strip() if isinstance(raw_theme_id, str) and raw_theme_id.strip() else ""
+    )
+    theme_gen = raw_app.get("themeGeneration")
+    if not isinstance(theme_gen, int) or theme_gen < 3:
+        if not clean_theme_id or clean_theme_id == "workbench-dark":
+            active_theme_id = "twilight-forge"
+        else:
+            active_theme_id = clean_theme_id
+    else:
+        active_theme_id = clean_theme_id or "twilight-forge"
     appearance = AppearanceConfig(
-        active_theme_id=str(raw_app.get("activeThemeId") or "workbench-dark").strip()
-        or "workbench-dark",
+        active_theme_id=active_theme_id,
         external_theme_pack_path=clean_pack,
         refresh_on_focus=bool(raw_app.get("refreshOnFocus", True)),
         sync_portfolio_on_startup=bool(raw_app.get("syncPortfolioOnStartup", False)),
+        close_to_tray=bool(raw_app.get("closeToTray", False)),
     )
 
     raw_ui = data.get("uiState") if isinstance(data.get("uiState"), dict) else {}
     last_sel = raw_ui.get("lastSelectedProject")
     clean_last = str(last_sel).strip() if isinstance(last_sel, str) and last_sel.strip() else None
+    raw_zoom = raw_ui.get("textZoomPercent")
+    text_zoom = (
+        clamp_text_zoom(raw_zoom)
+        if isinstance(raw_zoom, int) and not isinstance(raw_zoom, bool)
+        else DEFAULT_TEXT_ZOOM
+    )
     ui_state = UiState(
         last_selected_project=clean_last,
         collapsed_categories=_str_list_allow_empty(raw_ui.get("collapsedCategories"), ()),
         recent_projects=_str_list_allow_empty(raw_ui.get("recentProjects"), ()),
         pinned_order=tuple(
             dict.fromkeys(
-                normalize_project_key(item)
+                normalize_pinned_token(item)
                 for item in _str_list_allow_empty(raw_ui.get("pinnedOrder"), ())
             )
         ),
+        text_zoom_percent=text_zoom,
     )
+
+    routines: list[RoutineDef] = []
+    raw_routines = data.get("routines")
+    if isinstance(raw_routines, list):
+        for idx, r_item in enumerate(raw_routines):
+            if not isinstance(r_item, dict):
+                continue
+            r_name = str(r_item.get("name") or "").strip()
+            r_id = str(
+                r_item.get("id") or slugify_routine_id(r_name or f"routine-{idx + 1}")
+            ).strip()
+            if not r_name:
+                r_name = r_id
+            parsed_items: list[RoutineItemDef] = []
+            raw_items = r_item.get("items")
+            if isinstance(raw_items, list):
+                for entry_obj in raw_items:
+                    if not isinstance(entry_obj, dict):
+                        continue
+                    raw_pk = str(entry_obj.get("projectKey") or "").strip()
+                    if not raw_pk:
+                        continue
+                    parsed_items.append(
+                        RoutineItemDef(
+                            project_key=normalize_project_key(raw_pk),
+                            sync_git=bool(entry_obj.get("syncGit", True)),
+                            launch_enabled=bool(entry_obj.get("launchEnabled", False)),
+                            launch_command=_str_list_allow_empty(
+                                entry_obj.get("launchCommand"), ()
+                            ),
+                            launch_in_terminal=bool(entry_obj.get("launchInTerminal", False)),
+                            alive_match=str(entry_obj.get("aliveMatch") or "").strip(),
+                        )
+                    )
+            include_routines = tuple(
+                dict.fromkeys(
+                    ref
+                    for ref in _str_list_allow_empty(r_item.get("includeRoutines"), ())
+                    if ref != r_id
+                )
+            )
+            routines.append(
+                RoutineDef(
+                    id=r_id,
+                    name=r_name,
+                    items=tuple(parsed_items),
+                    include_routines=include_routines,
+                )
+            )
+
+    folders: list[ProjectFolderDef] = []
+    raw_folders = data.get("folders")
+    seen_folder_ids: set[str] = set()
+    assigned_member_keys: set[str] = set()
+    if isinstance(raw_folders, list):
+        for idx, f_item in enumerate(raw_folders):
+            if not isinstance(f_item, dict):
+                continue
+            f_name = str(f_item.get("name") or "").strip()
+            raw_id = str(f_item.get("id") or "").strip()
+            f_id = (
+                raw_id
+                if raw_id and raw_id not in seen_folder_ids
+                else slugify_folder_id(
+                    f_name or f"folder-{idx + 1}",
+                    seen_folder_ids,
+                )
+            )
+            seen_folder_ids.add(f_id)
+            if not f_name:
+                f_name = f_id
+            members: list[str] = []
+            for raw_pk in _str_list_allow_empty(f_item.get("projectKeys"), ()):
+                norm_pk = normalize_project_key(raw_pk)
+                if norm_pk not in assigned_member_keys:
+                    assigned_member_keys.add(norm_pk)
+                    members.append(norm_pk)
+            raw_cat = f_item.get("category")
+            clean_cat = (
+                str(raw_cat).strip() if isinstance(raw_cat, str) and raw_cat.strip() else None
+            )
+            folders.append(
+                ProjectFolderDef(
+                    id=f_id,
+                    name=f_name,
+                    project_keys=tuple(members),
+                    category=clean_cat,
+                    pinned=bool(f_item.get("pinned", False)),
+                )
+            )
 
     return WorkspaceConfig(
         roots=tuple(roots),
@@ -779,6 +1552,8 @@ def workspace_config_from_dict(data: dict[str, Any]) -> WorkspaceConfig:
         tools=tools,
         appearance=appearance,
         ui_state=ui_state,
+        routines=tuple(routines),
+        folders=tuple(folders),
     )
 
 
@@ -804,9 +1579,11 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
         "manualProjects": list(config.manual_projects),
         "projectOverrides": {
             key: {
+                **({"displayName": ov.display_name} if ov.display_name else {}),
                 "category": ov.category,
                 "pinned": ov.pinned,
                 "hidden": ov.hidden,
+                **({"customIcon": ov.custom_icon} if ov.custom_icon else {}),
                 **(
                     {
                         "customScripts": [
@@ -822,6 +1599,18 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
                     else {}
                 ),
                 **({"scriptOrder": list(ov.script_order)} if ov.script_order else {}),
+                **({"scriptLabels": dict(ov.script_labels)} if ov.script_labels else {}),
+                **(
+                    {"scriptPreferTerminal": dict(ov.script_prefer_terminal)}
+                    if ov.script_prefer_terminal
+                    else {}
+                ),
+                **(
+                    {"lastLaunchScriptId": ov.last_launch_script_id}
+                    if ov.last_launch_script_id
+                    else {}
+                ),
+                **({"lastLaunchInTerminal": True} if ov.last_launch_in_terminal else {}),
             }
             for key, ov in sorted(config.project_overrides.items())
         },
@@ -835,17 +1624,69 @@ def workspace_config_to_dict(config: WorkspaceConfig) -> dict[str, Any]:
             "pwshFallback": list(config.tools.pwsh_fallback),
         },
         "appearance": {
+            "themeGeneration": 3,
             "activeThemeId": config.appearance.active_theme_id,
             "externalThemePackPath": config.appearance.external_theme_pack_path,
             "refreshOnFocus": config.appearance.refresh_on_focus,
             "syncPortfolioOnStartup": config.appearance.sync_portfolio_on_startup,
+            "closeToTray": config.appearance.close_to_tray,
         },
         "uiState": {
             "lastSelectedProject": config.ui_state.last_selected_project,
             "collapsedCategories": list(config.ui_state.collapsed_categories),
             "recentProjects": list(config.ui_state.recent_projects),
             "pinnedOrder": list(config.ui_state.pinned_order),
+            **(
+                {"textZoomPercent": config.ui_state.text_zoom_percent}
+                if config.ui_state.text_zoom_percent != DEFAULT_TEXT_ZOOM
+                else {}
+            ),
         },
+        **(
+            {
+                "routines": [
+                    {
+                        "id": routine.id,
+                        "name": routine.name,
+                        "items": [
+                            {
+                                "projectKey": item.project_key,
+                                "syncGit": item.sync_git,
+                                "launchEnabled": item.launch_enabled,
+                                "launchCommand": list(item.launch_command),
+                                "launchInTerminal": item.launch_in_terminal,
+                                "aliveMatch": item.alive_match,
+                            }
+                            for item in routine.items
+                        ],
+                        **(
+                            {"includeRoutines": list(routine.include_routines)}
+                            if routine.include_routines
+                            else {}
+                        ),
+                    }
+                    for routine in config.routines
+                ]
+            }
+            if config.routines
+            else {}
+        ),
+        **(
+            {
+                "folders": [
+                    {
+                        "id": folder.id,
+                        "name": folder.name,
+                        "projectKeys": list(folder.project_keys),
+                        **({"category": folder.category} if folder.category else {}),
+                        "pinned": folder.pinned,
+                    }
+                    for folder in config.folders
+                ]
+            }
+            if config.folders
+            else {}
+        ),
     }
 
 

@@ -7,6 +7,8 @@ from pathlib import Path
 
 from gitit.theme import (
     BUILTIN_THEMES,
+    LAVENDER_ATELIER,
+    TWILIGHT_FORGE,
     WORKBENCH_DARK,
     WORKBENCH_LIGHT,
     compile_qss,
@@ -17,6 +19,8 @@ from gitit.theme import (
 
 
 def test_builtin_themes_compile_clean_qss() -> None:
+    assert "twilight-forge" in BUILTIN_THEMES
+    assert "lavender-atelier" in BUILTIN_THEMES
     assert "workbench-dark" in BUILTIN_THEMES
     assert "workbench-light" in BUILTIN_THEMES
 
@@ -26,8 +30,12 @@ def test_builtin_themes_compile_clean_qss() -> None:
         assert tokens.accent_primary in qss
         assert "QMainWindow" in qss
         assert 'QPushButton[variant="primary"]' in qss
+        assert 'QToolButton[variant="launch"]' in qss
+        assert "QFrame#gameCard" in qss
 
-    assert get_builtin_theme("unknown-id") == WORKBENCH_DARK
+    assert get_builtin_theme("unknown-id") == TWILIGHT_FORGE
+    assert get_builtin_theme("lavender-atelier") == LAVENDER_ATELIER
+    assert get_builtin_theme("workbench-dark") == WORKBENCH_DARK
 
 
 def test_load_theme_pack_merges_tokens_and_blocks_path_traversal(tmp_path: Path) -> None:
@@ -66,8 +74,8 @@ def test_load_theme_pack_merges_tokens_and_blocks_path_traversal(tmp_path: Path)
     assert tokens.bg_canvas == "#1e1b24"
     assert tokens.bg_surface == "#2a2533"
     assert tokens.accent_primary == "#6a3fa0"
-    # Invalid color value was safely ignored (kept base dark token)
-    assert tokens.text_primary == WORKBENCH_DARK.text_primary
+    # Invalid color value was safely ignored (kept base Twilight Forge dark token)
+    assert tokens.text_primary == TWILIGHT_FORGE.text_primary
     # Only safe in-pack asset survived
     assert set(tokens.assets) == {"badge"}
     assert tokens.assets["badge"] == badge.resolve()

@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from gitit.scripts_ops import append_extra_args, discover_project_scripts, parse_command_args
+from gitit.scripts_ops import (
+    append_extra_args,
+    discover_project_scripts,
+    parse_command_args,
+    resolve_project_executable,
+)
 from gitit.workspace import CustomScriptDef
 
 
@@ -143,3 +148,33 @@ def test_parse_command_args_extra_args_and_custom_scripts_priority(tmp_path: Pat
         config_path=cfg_path,
     )
     assert [s.name for s in reordered[:2]] == ["scribe", "dev"]
+
+
+def test_discover_executables_and_resolve_relative_exe(tmp_path: Path) -> None:
+    root_exe = tmp_path / "demo.exe"
+    root_exe.write_bytes(b"MZ")
+    (tmp_path / "unins000.exe").write_bytes(b"MZ")
+
+    dist_app = tmp_path / "dist" / "DemoApp"
+    dist_app.mkdir(parents=True)
+    app_exe = dist_app / "DemoApp.exe"
+    app_exe.write_bytes(b"MZ")
+
+    internal_dir = tmp_path / "dist" / "_internal"
+    internal_dir.mkdir(parents=True)
+    (internal_dir / "helper.exe").write_bytes(b"MZ")
+
+    found = {s.name: s for s in discover_project_scripts(tmp_path)}
+    assert "demo.exe" in found
+    assert found["demo.exe"].source == "exe"
+    assert found["demo.exe"].command == ("demo.exe",)
+    assert found["demo.exe"].prefer_terminal is False
+    assert "dist/DemoApp/DemoApp.exe" in found
+    assert "unins000.exe" not in found
+    assert "dist/_internal/helper.exe" not in found
+
+    resolved = resolve_project_executable(tmp_path, "dist/DemoApp/DemoApp.exe")
+    assert Path(resolved) == app_exe.resolve()
+    assert resolve_project_executable(tmp_path, "missing-tool", which=lambda _n: None) == (
+        "missing-tool"
+    )

@@ -1,0 +1,392 @@
+"""Pure-Python tests for Named Routines, Dual-Track Check Alive, Batch Sync & CLI."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from gitit.cli import build_parser
+from gitit.git_ops import GitClient, PullResult
+from gitit.routines_cli import run_routine_cli
+from gitit.routines_ops import (
+    RunningProcessInfo,
+    TrackedProcessRecord,
+    check_all_projects_alive,
+    check_project_alive,
+    derive_alive_signature,
+    load_tracked_pids,
+    resolve_routine_items,
+    run_routine,
+    save_tracked_pids,
+    spawn_detached_project_command,
+    stop_tracked_project,
+    summarize_routine_counts,
+    sync_routine,
+)
+from gitit.workspace import (
+    AppearanceConfig,
+    RootScanMode,
+    RoutineDef,
+    RoutineItemDef,
+    WorkspaceConfig,
+    WorkspaceRoot,
+    delete_routine,
+    discover_workspace,
+    find_routine,
+    load_workspace_config,
+    normalize_project_key,
+    save_workspace_config,
+    slugify_routine_id,
+    upsert_routine,
+)
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+
+
+def _init_repo_with_origin(tmp_path: Path, name: str) -> Path:
+    repo = tmp_path / "ws" / "cat" / name
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    (repo / "README.md").write_text(f"# {name}\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "🎉 init(init): initial commit")
+    _git(repo, "remote", "add", "origin", "https://example.invalid/demo.git")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "config", "branch.main.remote", "origin")
+    _git(repo, "config", "branch.main.merge", "refs/heads/main")
+    return repo
+
+
+def test_routine_schema_roundtrip_and_helpers(tmp_path: Path) -> None:
+    proj_key = normalize_project_key(tmp_path / "scribe")
+    routine = RoutineDef(
+        id=slugify_routine_id("Morning Sync"),
+        name="Morning Sync",
+        items=(
+            RoutineItemDef(
+                project_key=proj_key,
+                sync_git=True,
+                launch_enabled=True,
+                launch_command=("uv", "run", "scribe", "--dev"),
+                launch_in_terminal=False,
+                alive_match="scribe",
+            ),
+        ),
+    )
+    cfg = WorkspaceConfig(appearance=AppearanceConfig(close_to_tray=True))
+    cfg = upsert_routine(cfg, routine)
+    assert find_routine(cfg, "morning-sync") == routine
+    assert find_routine(cfg, "MORNING SYNC") == routine
+
+    cfg_path = tmp_path / "workspace.json"
+    save_workspace_config(cfg, cfg_path)
+    loaded, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    assert loaded.appearance.close_to_tray is True
+    assert loaded.routines == (routine,)
+
+    removed = delete_routine(loaded, "morning-sync")
+    assert removed.routines == ()
+
+
+def test_derive_alive_signature_and_dual_track_check_alive(tmp_path: Path) -> None:
+    assert derive_alive_signature(("uv", "run", "scribe", "--dev")) == "scribe"
+    assert derive_alive_signature(("python", "scripts/bot.py")) == "scripts/bot.py"
+    assert derive_alive_signature(("uv", "run", "app"), "custom-app.exe") == "custom-app.exe"
+
+    proj_a = tmp_path / "ws" / "cat" / "alpha"
+    proj_b = tmp_path / "ws" / "cat" / "beta"
+    proj_c = tmp_path / "ws" / "cat" / "gamma"
+    for p in (proj_a, proj_b, proj_c):
+        p.mkdir(parents=True)
+        (p / "pyproject.toml").write_text("[project]\nname='p'\n", encoding="utf-8")
+
+    pids_path = tmp_path / "running_pids.json"
+    key_a = normalize_project_key(proj_a)
+    key_b = normalize_project_key(proj_b)
+    key_c = normalize_project_key(proj_c)
+    save_tracked_pids(
+        {
+            key_a: TrackedProcessRecord(key_a, pid=1111, command=("alpha",), started_at="now"),
+            key_c: TrackedProcessRecord(key_c, pid=9999, command=("gamma",), started_at="now"),
+        },
+        pids_path,
+    )
+
+    procs = (
+        RunningProcessInfo(pid=1111, name="python.exe", command_line="python alpha.py"),
+        RunningProcessInfo(pid=2222, name="scribe.exe", command_line="scribe --dev"),
+        RunningProcessInfo(pid=3333, name="gitit.exe", command_line="gitit routine status scribe"),
+    )
+
+    # Track 1 matches tracked PID
+    st_a = check_project_alive(
+        key_a,
+        tracked=load_tracked_pids(pids_path),
+        processes=procs,
+    )
+    assert st_a.alive is True
+    assert st_a.matched_by == "tracked_pid"
+    assert st_a.pid == 1111
+
+    # Track 2 matches external process & ignores `gitit routine` self-invocation
+    st_b = check_project_alive(key_b, signature="scribe", processes=procs)
+    assert st_b.alive is True
+    assert st_b.matched_by == "process_match"
+    assert st_b.pid == 2222
+
+    # Dead tracked PID is pruned by check_all_projects_alive
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(tmp_path / "ws"), mode=RootScanMode.CATEGORIZED),),
+        routines=(
+            RoutineDef(
+                id="r1",
+                name="Daily",
+                items=(RoutineItemDef(project_key=key_b, alive_match="scribe"),),
+            ),
+        ),
+    )
+    scan = discover_workspace(cfg)
+    alive_map = check_all_projects_alive(
+        scan.projects,
+        cfg,
+        pids_path=pids_path,
+        process_probe=lambda: procs,
+    )
+    assert set(alive_map) == {key_a, key_b}
+    assert set(load_tracked_pids(pids_path)) == {key_a}
+
+
+def test_sync_and_run_routine_with_real_repos_and_duplicate_guard(tmp_path: Path) -> None:
+    clean_repo = _init_repo_with_origin(tmp_path, "clean-svc")
+    dirty_repo = _init_repo_with_origin(tmp_path, "dirty-svc")
+    (dirty_repo / "README.md").write_text("# dirty local edit\n", encoding="utf-8")
+
+    ahead_repo = _init_repo_with_origin(tmp_path, "ahead-svc")
+    (ahead_repo / "extra.txt").write_text("local commit\n", encoding="utf-8")
+    _git(ahead_repo, "add", ".")
+    _git(ahead_repo, "commit", "-m", "✨ feat(core): unpushed commit")
+
+    class SandboxSafePullGitClient(GitClient):
+        def pull(self, branch: str) -> PullResult:
+            # Avoid invoking MSYS sh.exe in sandbox while testing real repo summary logic
+            return PullResult(ok=True, stdout=f"Already up to date ({branch}).")
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(tmp_path / "ws"), mode=RootScanMode.CATEGORIZED),)
+    )
+    scan = discover_workspace(cfg)
+    proj_map = {p.key: p for p in scan.projects}
+
+    routine = RoutineDef(
+        id="morning",
+        name="Morning",
+        items=(
+            RoutineItemDef(
+                project_key=normalize_project_key(clean_repo),
+                sync_git=True,
+                launch_enabled=True,
+                launch_command=("clean-svc", "--bg"),
+                alive_match="clean-svc",
+            ),
+            RoutineItemDef(
+                project_key=normalize_project_key(dirty_repo),
+                sync_git=True,
+                launch_enabled=True,
+                launch_command=("dirty-svc",),
+                alive_match="dirty-svc",
+            ),
+            RoutineItemDef(
+                project_key=normalize_project_key(ahead_repo),
+                sync_git=True,
+                launch_enabled=False,
+            ),
+        ),
+    )
+
+    sync_report = sync_routine(routine, proj_map, git_factory=SandboxSafePullGitClient)
+    by_name = {i.project_name: i for i in sync_report.items}
+    assert by_name["clean-svc"].status == "synced"
+    assert by_name["dirty-svc"].status == "dirty"
+    assert by_name["dirty-svc"].needs_attention is True
+    assert by_name["ahead-svc"].status == "unpushed"
+    assert by_name["ahead-svc"].needs_attention is True
+
+    spawned: list[list[str]] = []
+
+    class FakeProc:
+        pid = 4321
+
+    def fake_popen(cmd: list[str], **_kw: Any) -> FakeProc:
+        spawned.append(list(cmd))
+        return FakeProc()
+
+    pids_path = tmp_path / "running_pids.json"
+    procs = (RunningProcessInfo(pid=7777, name="dirty-svc.exe", command_line="dirty-svc"),)
+    run_report = run_routine(
+        routine,
+        proj_map,
+        cfg,
+        include_sync=False,
+        pids_path=pids_path,
+        popen=fake_popen,
+        which=lambda x: x,
+        process_probe=lambda: procs,
+    )
+    launch_by_name = {i.project_name: i for i in run_report.launches}
+    assert launch_by_name["clean-svc"].status == "launched"
+    assert launch_by_name["clean-svc"].pid == 4321
+    assert launch_by_name["dirty-svc"].status == "already_alive"
+    assert spawned == [["clean-svc", "--bg"]]
+
+    # Stopping tracked PID removes it cleanly
+    ok, _msg = stop_tracked_project(
+        normalize_project_key(clean_repo),
+        pids_path=pids_path,
+        runner=lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""),
+    )
+    assert ok is True
+    assert load_tracked_pids(pids_path) == {}
+
+    # Detached spawn helper handles missing dir safely
+    ok2, pid2, err2 = spawn_detached_project_command(tmp_path / "missing", ("app",))
+    assert ok2 is False
+    assert pid2 is None
+    assert err2 is not None
+
+
+def test_cli_routine_parser_and_json_output(tmp_path: Path, capsys: Any) -> None:
+    parser = build_parser()
+    args = parser.parse_args(["routine", "run", "morning", "--no-sync", "--json"])
+    assert args.command == "routine"
+    assert args.routine_action == "run"
+    assert args.name == "morning"
+    assert args.no_sync is True
+    assert args.json is True
+
+    ws = tmp_path / "ws"
+    proj = ws / "cat" / "demo-svc"
+    proj.mkdir(parents=True)
+    (proj / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "workspace.json"
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws), mode=RootScanMode.CATEGORIZED),),
+        routines=(
+            RoutineDef(
+                id="morning",
+                name="Morning",
+                items=(RoutineItemDef(project_key=normalize_project_key(proj), sync_git=False),),
+            ),
+        ),
+    )
+    save_workspace_config(cfg, cfg_path)
+
+    assert run_routine_cli("list", as_json=True, config_path=cfg_path) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["routines"][0]["id"] == "morning"
+
+    assert (
+        run_routine_cli(
+            "status",
+            name="morning",
+            as_json=True,
+            config_path=cfg_path,
+            process_probe=lambda: (),
+        )
+        == 0
+    )
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["runningCount"] == 0
+    assert status_out["projects"][0]["name"] == "demo-svc"
+
+
+def test_routine_composition_roundtrip_cycle_guard_and_pruning(tmp_path: Path) -> None:
+    k_a = normalize_project_key(tmp_path / "alpha")
+    k_b = normalize_project_key(tmp_path / "beta")
+    k_c = normalize_project_key(tmp_path / "gamma")
+
+    r_sync = RoutineDef(
+        id="daily-sync",
+        name="Daily Sync",
+        items=(RoutineItemDef(project_key=k_a, sync_git=True, launch_enabled=False),),
+    )
+    r_open = RoutineDef(
+        id="start-apps",
+        name="Start Apps",
+        items=(
+            RoutineItemDef(
+                project_key=k_b,
+                sync_git=False,
+                launch_enabled=True,
+                launch_command=("beta", "--dev"),
+                alive_match="beta",
+            ),
+            RoutineItemDef(
+                project_key=k_a,
+                sync_git=False,
+                launch_enabled=True,
+                launch_command=("alpha",),
+            ),
+        ),
+    )
+    r_combo = RoutineDef(
+        id="morning-all",
+        name="Morning All",
+        items=(RoutineItemDef(project_key=k_c, sync_git=True, launch_enabled=False),),
+        include_routines=("daily-sync", "start-apps"),
+    )
+
+    cfg = WorkspaceConfig(routines=(r_sync, r_open, r_combo))
+    resolved = resolve_routine_items(r_combo, cfg)
+    by_key = {item.project_key: item for item in resolved}
+    assert set(by_key) == {k_a, k_b, k_c}
+    # k_a merged sync=True from daily-sync + launch=True from start-apps
+    assert by_key[k_a].sync_git is True
+    assert by_key[k_a].launch_enabled is True
+    assert by_key[k_a].launch_command == ("alpha",)
+    assert by_key[k_b].sync_git is False
+    assert by_key[k_b].launch_enabled is True
+    assert by_key[k_c].sync_git is True
+    assert by_key[k_c].launch_enabled is False
+    assert summarize_routine_counts(r_combo, cfg) == (2, 2)
+
+    # Round-trip workspace.json preserves includeRoutines
+    cfg_path = tmp_path / "workspace.json"
+    save_workspace_config(cfg, cfg_path)
+    loaded, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    assert find_routine(loaded, "morning-all").include_routines == ("daily-sync", "start-apps")
+
+    # Deleting sub-routine prunes dangling reference cleanly
+    pruned = delete_routine(loaded, "daily-sync")
+    assert find_routine(pruned, "morning-all").include_routines == ("start-apps",)
+
+    # Cycle guard prevents infinite recursion on A -> B -> A
+    cyc_a = RoutineDef(
+        id="cyc-a",
+        name="A",
+        items=(RoutineItemDef(project_key=k_a, sync_git=True),),
+        include_routines=("cyc-b",),
+    )
+    cyc_b = RoutineDef(
+        id="cyc-b",
+        name="B",
+        items=(RoutineItemDef(project_key=k_b, launch_enabled=True, sync_git=False),),
+        include_routines=("cyc-a",),
+    )
+    cyc_cfg = WorkspaceConfig(routines=(cyc_a, cyc_b))
+    assert summarize_routine_counts(cyc_a, cyc_cfg) == (1, 1)

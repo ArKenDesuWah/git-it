@@ -25,6 +25,16 @@ DEFAULT_HIDDEN_DIRS: frozenset[str] = frozenset(
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg"}
 )
+VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".webm", ".mov", ".m4v", ".avi", ".mkv"})
+MARKDOWN_EXTENSIONS: frozenset[str] = frozenset({".md", ".markdown", ".mdx", ".mdown", ".mkd"})
+README_CANDIDATES: tuple[str, ...] = (
+    "README.md",
+    "README.zh-TW.md",
+    "README.zh-Hant.md",
+    "readme.md",
+    "README.MD",
+    "README.txt",
+)
 
 
 class PreviewKind(StrEnum):
@@ -32,6 +42,7 @@ class PreviewKind(StrEnum):
 
     TEXT = "text"
     IMAGE = "image"
+    VIDEO = "video"
     BINARY = "binary"
     ERROR = "error"
 
@@ -58,6 +69,11 @@ class FilePreview:
     line_count: int = 0
     content: str = ""
     is_truncated: bool = False
+
+
+def is_markdown_path(path: str | Path) -> bool:
+    """Return True if `path` has a recognized Markdown file extension."""
+    return Path(path).suffix.lower() in MARKDOWN_EXTENSIONS
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -203,7 +219,7 @@ def read_file_preview(
     project_root: Path,
     rel_path: str,
     *,
-    max_bytes: int = 256_000,
+    max_bytes: int = 1_048_576,
 ) -> FilePreview:
     """Safely read a text/image/binary preview without loading huge files into memory."""
     target = _resolve_contained(project_root, rel_path)
@@ -230,6 +246,14 @@ def read_file_preview(
             rel_path=rel_path,
             abs_path=target,
             kind=PreviewKind.IMAGE,
+            size_bytes=size_bytes,
+        )
+
+    if target.suffix.lower() in VIDEO_EXTENSIONS:
+        return FilePreview(
+            rel_path=rel_path,
+            abs_path=target,
+            kind=PreviewKind.VIDEO,
             size_bytes=size_bytes,
         )
 
@@ -266,3 +290,47 @@ def read_file_preview(
         content=text,
         is_truncated=is_truncated,
     )
+
+
+def write_project_file(
+    project_root: Path,
+    rel_path: str,
+    content: str,
+) -> Path:
+    """Safely write UTF-8 text to a contained project file, preserving existing CRLF endings."""
+    target = _resolve_contained(project_root, rel_path)
+    if target is None:
+        raise ValueError(f"路徑超出專案目錄範圍：{rel_path}")
+    if target.exists() and target.is_dir():
+        raise ValueError(f"目標路徑為資料夾，無法寫入：{rel_path}")
+
+    use_crlf = False
+    if target.is_file():
+        try:
+            with target.open("rb") as handle:
+                sample = handle.read(65_536)
+            use_crlf = b"\r\n" in sample
+        except OSError:
+            use_crlf = False
+
+    normalized = content.replace("\r\n", "\n")
+    if use_crlf:
+        normalized = normalized.replace("\n", "\r\n")
+    target.write_bytes(normalized.encode("utf-8"))
+    return target
+
+
+def read_project_readme(
+    project_root: Path,
+    *,
+    max_bytes: int = 131_072,
+) -> tuple[str | None, str]:
+    """Read the first available README file inside `project_root` safely."""
+    for name in README_CANDIDATES:
+        resolved = _resolve_contained(project_root, name)
+        if resolved is None or not resolved.is_file():
+            continue
+        preview = read_file_preview(project_root, name, max_bytes=max_bytes)
+        if preview.kind == PreviewKind.TEXT and preview.content.strip():
+            return name, preview.content
+    return None, ""

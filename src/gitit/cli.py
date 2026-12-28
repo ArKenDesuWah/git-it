@@ -11,7 +11,9 @@ from gitit import __version__
 from gitit.config import load_config
 from gitit.git_ops import GitClient, GitCommandError
 from gitit.github_api import GitHubClient
+from gitit.platform.launcher import open_in_terminal, run_command_in_terminal
 from gitit.projects_cli import run_projects_workflow
+from gitit.routines_cli import run_routine_cli
 from gitit.ui import QuestionaryUI
 from gitit.workflows import (
     run_config_workflow,
@@ -109,6 +111,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="套用指定本機 Theme Pack 目錄（含 theme.json）",
     )
     app_parser.add_argument(
+        "--tray",
+        action="store_true",
+        help="以系統匣常駐模式啟動（背景待命，不立即彈出主視窗）",
+    )
+    app_parser.add_argument(
         "--self-test",
         nargs="?",
         const="",
@@ -116,6 +123,37 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REPORT_FILE",
         help="執行無副作用桌面環境自檢並退出",
     )
+
+    routine_parser = subparsers.add_parser(
+        "routine",
+        help="Application Dock 批次管理：列出、檢查存活狀態 (Alive)、批次同步或啟動 Routine",
+    )
+    routine_sub = routine_parser.add_subparsers(dest="routine_action", metavar="<action>")
+    r_list = routine_sub.add_parser("list", help="列出所有已設定的 Routine")
+    r_list.add_argument("--json", action="store_true", help="輸出 JSON 格式供外部工具解析")
+
+    r_status = routine_sub.add_parser("status", help="檢查專案或 Routine 執行中狀態 (Check Alive)")
+    r_status.add_argument("name", nargs="?", default=None, help="Routine ID 或名稱（選填）")
+    r_status.add_argument("--json", action="store_true", help="輸出 JSON 格式")
+
+    r_sync = routine_sub.add_parser("sync", help="批次安全同步／檢查 Routine 專案清單")
+    r_sync.add_argument("name", help="Routine ID 或名稱")
+    r_sync.add_argument(
+        "--open-conflicts",
+        action="store_true",
+        help="針對有未提交變更、未推送或衝突的專案自動開啟終端機",
+    )
+    r_sync.add_argument("--json", action="store_true", help="輸出 JSON 格式")
+
+    r_run = routine_sub.add_parser("run", help="執行 Routine（批次同步＋防重複啟動專案程式）")
+    r_run.add_argument("name", help="Routine ID 或名稱")
+    r_run.add_argument("--no-sync", action="store_true", help="略過 Git 同步，僅執行啟動檢查")
+    r_run.add_argument(
+        "--open-conflicts",
+        action="store_true",
+        help="針對有未提交變更、未推送或衝突的專案自動開啟終端機",
+    )
+    r_run.add_argument("--json", action="store_true", help="輸出 JSON 格式")
 
     open_parser = subparsers.add_parser(
         "open",
@@ -204,6 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     project=args.project,
                     theme_pack=args.theme_pack,
                     self_test=args.self_test,
+                    start_in_tray=bool(args.tray),
                 )
             except ModuleNotFoundError as exc:
                 if exc.name and exc.name.startswith("PySide6"):
@@ -213,6 +252,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     return 1
                 raise
+
+        if args.command == "routine":
+            action = args.routine_action or "list"
+            return run_routine_cli(
+                action,
+                name=getattr(args, "name", None),
+                as_json=bool(getattr(args, "json", False)),
+                no_sync=bool(getattr(args, "no_sync", False)),
+                open_conflicts=bool(getattr(args, "open_conflicts", False)),
+                open_terminal_cb=lambda p: open_in_terminal(p),
+                run_terminal_cb=lambda p, cmd: (
+                    (res := run_command_in_terminal(p, cmd)).ok,
+                    res.error,
+                ),
+            )
 
         if args.command == "open":
             github = GitHubClient()

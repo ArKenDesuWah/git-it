@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shlex
+import shutil
 import tomllib
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +37,15 @@ class ProjectScript:
     is_custom: bool = False
     custom_index: int | None = None
     source_file: Path | None = None
+    label: str = ""
 
     @property
     def script_id(self) -> str:
         return f"{self.source}:{self.name}"
+
+    @property
+    def display_name(self) -> str:
+        return self.label or self.name
 
     @property
     def command_display(self) -> str:
@@ -299,11 +306,115 @@ def _discover_scripts_folder(project_dir: Path, *, is_uv_project: bool) -> list[
     return found
 
 
+_IGNORED_EXE_PREFIXES: tuple[str, ...] = (
+    "unins",
+    "setup",
+    "vc_redist",
+    "python",
+    "pip",
+    "uv",
+    "node",
+    "crashpad",
+)
+
+
+def _is_ignored_exe(exe_path: Path) -> bool:
+    stem = exe_path.stem.lower()
+    if any(stem.startswith(prefix) for prefix in _IGNORED_EXE_PREFIXES):
+        return True
+    return "helper" in stem
+
+
+def _discover_executables(project_dir: Path) -> list[ProjectScript]:
+    """Discover standalone/built `.exe` binaries in project root and `dist/` folders."""
+    candidates: list[Path] = []
+    search_dirs: list[Path] = [project_dir]
+    dist_dir = project_dir / "dist"
+    if dist_dir.is_dir():
+        search_dirs.append(dist_dir)
+        with contextlib.suppress(OSError):
+            search_dirs.extend(
+                sub
+                for sub in sorted(dist_dir.iterdir(), key=lambda p: p.name.casefold())
+                if (
+                    sub.is_dir()
+                    and not sub.name.startswith((".", "_"))
+                    and sub.name.lower() != "_internal"
+                )
+            )
+
+    for folder in search_dirs:
+        try:
+            entries = sorted(folder.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for item in entries:
+            if (
+                not item.is_file()
+                or item.name.startswith(".")
+                or item.suffix.lower() != ".exe"
+                or _is_ignored_exe(item)
+            ):
+                continue
+            candidates.append(item)
+
+    found: list[ProjectScript] = []
+    seen_rel: set[str] = set()
+    for exe_path in candidates:
+        try:
+            rel_posix = exe_path.relative_to(project_dir).as_posix()
+        except ValueError:
+            continue
+        if rel_posix in seen_rel:
+            continue
+        seen_rel.add(rel_posix)
+        found.append(
+            ProjectScript(
+                name=rel_posix,
+                source="exe",
+                command=(rel_posix,),
+                description=f"執行檔 {rel_posix}",
+                prefer_terminal=False,
+                source_file=exe_path,
+            )
+        )
+    return found
+
+
+def resolve_project_executable(
+    project_dir: Path,
+    raw_exe: str,
+    *,
+    search_path: str | None = None,
+    which: Callable[..., str | None] = shutil.which,
+) -> str:
+    """Resolve absolute, project-relative (`.exe`), or PATH executable safely."""
+    clean = raw_exe.strip()
+    if not clean:
+        return raw_exe
+    direct = Path(clean)
+    if direct.is_absolute():
+        return str(direct) if direct.is_file() else raw_exe
+    rel = project_dir / clean
+    if rel.is_file():
+        try:
+            return str(rel.resolve())
+        except OSError:
+            return str(rel)
+    if which is shutil.which:
+        found = which(clean, path=search_path) or which(clean)
+    else:
+        found = which(clean)
+    return found or raw_exe
+
+
 def discover_project_scripts(
     project_dir: Path,
     *,
     custom_scripts: Sequence[CustomScriptDef] = (),
     script_order: Sequence[str] = (),
+    script_labels: Mapping[str, str] | None = None,
+    script_prefer_terminal: Mapping[str, bool] | None = None,
     config_path: Path | None = None,
 ) -> list[ProjectScript]:
     """Discover runnable scripts from custom overrides, pyproject.toml, package.json & scripts/."""
@@ -335,6 +446,7 @@ def discover_project_scripts(
             is_uv_project=(project_dir / "pyproject.toml").is_file(),
         )
     )
+    scripts.extend(_discover_executables(project_dir))
     if script_order:
         rank = {sid: idx for idx, sid in enumerate(script_order)}
         scripts = [
@@ -348,4 +460,61 @@ def discover_project_scripts(
                 ),
             )
         ]
+    if script_labels:
+        relabeled: list[ProjectScript] = []
+        for script in scripts:
+            raw_lbl = script_labels.get(script.script_id)
+            clean_lbl = str(raw_lbl).strip() if isinstance(raw_lbl, str) else ""
+            if clean_lbl and clean_lbl != script.name:
+                relabeled.append(replace(script, label=clean_lbl))
+            else:
+                relabeled.append(script)
+        scripts = relabeled
+    if script_prefer_terminal:
+        scripts = [
+            replace(script, prefer_terminal=bool(script_prefer_terminal[script.script_id]))
+            if script.script_id in script_prefer_terminal
+            else script
+            for script in scripts
+        ]
     return scripts
+
+
+_NON_APP_SCRIPT_NAMES = frozenset(
+    {"test", "tests", "lint", "format", "format-check", "typecheck", "check", "release", "publish"}
+)
+
+
+def _is_utility_name(name: str) -> bool:
+    lowered = name.strip().lower()
+    if lowered in _NON_APP_SCRIPT_NAMES:
+        return True
+    return any(
+        lowered.startswith(prefix)
+        for prefix in ("build:", "test:", "lint:", "release:", "push", "deploy")
+    )
+
+
+def pick_default_launch_script(scripts: Sequence[ProjectScript]) -> ProjectScript | None:
+    """Pick a sensible default app/dev script when no explicit LAUNCH binding exists."""
+    if not scripts:
+        return None
+
+    # 1. Prefer explicit app entrypoints and primary dev/start scripts
+    for script in scripts:
+        if script.source in ("project.scripts", "gui-scripts"):
+            return script
+        lower_name = script.name.strip().lower()
+        if script.source == "custom" and not _is_utility_name(lower_name):
+            return script
+        if script.source in ("npm", "pnpm", "yarn") and (
+            lower_name in ("dev", "start", "preview", "serve") or lower_name.startswith("dev:")
+        ):
+            return script
+
+    # 2. Avoid raw scripts/ folder helpers and utility tasks as fallback
+    for script in scripts:
+        if script.source != "scripts/" and not _is_utility_name(script.name):
+            return script
+
+    return scripts[0]
