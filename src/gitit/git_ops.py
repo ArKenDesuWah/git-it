@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -93,6 +94,18 @@ class PullResult:
     ok: bool
     stdout: str = ""
     stderr: str = ""
+
+
+@dataclass(frozen=True)
+class DiscardResult:
+    """Outcome of discarding selected working-tree / index changes."""
+
+    restored_paths: tuple[str, ...] = ()
+    removed_paths: tuple[str, ...] = ()
+
+    @property
+    def total_count(self) -> int:
+        return len(self.restored_paths) + len(self.removed_paths)
 
 
 @dataclass(frozen=True)
@@ -660,3 +673,120 @@ class GitClient:
         prefix = "" if (not raw_text or raw_text.endswith(("\n", "\r"))) else "\n"
         gitignore_path.write_text(f"{raw_text}{prefix}{clean}\n", encoding="utf-8")
         return gitignore_path, True
+
+    def _resolve_contained_path(self, rel_path: str) -> Path:
+        raw = rel_path.strip() if isinstance(rel_path, str) else ""
+        if not raw:
+            raise ValueError("檔案路徑不可為空白。")
+        normalized = raw.replace("\\", "/")
+        candidate_rel = Path(normalized)
+        if candidate_rel.is_absolute() or normalized.startswith("/"):
+            raise ValueError(f"拒絕存取倉庫外的絕對路徑：{rel_path}")
+        parts = [part for part in normalized.split("/") if part and part != "."]
+        if not parts:
+            raise ValueError(f"無效的檔案路徑：{rel_path}")
+        if any(part == ".." for part in parts):
+            raise ValueError(f"拒絕包含路徑穿越 (..) 的路徑：{rel_path}")
+        if parts[0].lower() == ".git":
+            raise ValueError(f"拒絕修改 Git 內部目錄：{rel_path}")
+
+        root = self.cwd.resolve()
+        target = self.cwd / Path(*parts)
+        try:
+            target.parent.resolve().relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"路徑超出倉庫範圍：{rel_path}") from exc
+        if target.exists() and not target.is_symlink():
+            resolved = target.resolve()
+            if resolved == root:
+                raise ValueError(f"拒絕刪除倉庫根目錄：{rel_path}")
+            try:
+                resolved.relative_to(root)
+            except ValueError as exc:
+                raise ValueError(f"路徑超出倉庫範圍：{rel_path}") from exc
+        return target
+
+    def _remove_working_tree_path(self, rel_path: str) -> bool:
+        target = self._resolve_contained_path(rel_path)
+        if target.is_symlink() or target.is_file():
+            target.unlink(missing_ok=True)
+            return True
+        if target.is_dir():
+            if target.resolve() == self.cwd.resolve():
+                raise ValueError(f"拒絕刪除倉庫根目錄：{rel_path}")
+            shutil.rmtree(target)
+            return True
+        return False
+
+    def discard_changes(self, files: Sequence[ChangedFile]) -> DiscardResult:
+        """Safely discard only the specified changed/untracked files without reset --hard."""
+        if not files:
+            return DiscardResult()
+
+        deduped: list[ChangedFile] = []
+        seen_items: set[tuple[str, str | None]] = set()
+        for item in files:
+            key = (item.path, item.orig_path)
+            if key in seen_items:
+                continue
+            seen_items.add(key)
+            self._resolve_contained_path(item.path)
+            if item.orig_path:
+                self._resolve_contained_path(item.orig_path)
+            deduped.append(item)
+
+        has_head = self.has_commits()
+        untracked_remove: list[str] = []
+        rm_cached: list[str] = []
+        delete_worktree: list[str] = []
+        restore_head_paths: list[str] = []
+
+        for item in deduped:
+            if item.is_untracked:
+                untracked_remove.append(item.path)
+                delete_worktree.append(item.path)
+            elif not has_head:
+                if item.is_staged:
+                    rm_cached.append(item.path)
+                delete_worktree.append(item.path)
+            elif item.index_status in ("A", "C"):
+                rm_cached.append(item.path)
+                delete_worktree.append(item.path)
+            elif item.index_status == "R" and item.orig_path:
+                rm_cached.append(item.path)
+                if item.path != item.orig_path:
+                    delete_worktree.append(item.path)
+                restore_head_paths.append(item.orig_path)
+            else:
+                restore_head_paths.append(item.path)
+
+        rm_cached_unique = list(dict.fromkeys(rm_cached))
+        restore_unique = list(dict.fromkeys(restore_head_paths))
+        delete_unique = list(dict.fromkeys(delete_worktree))
+
+        if rm_cached_unique:
+            self._run(["git", "rm", "--cached", "--force", "--", *rm_cached_unique])
+
+        if restore_unique:
+            self._run(
+                [
+                    "git",
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    *restore_unique,
+                ]
+            )
+
+        removed_paths = [
+            rel_path
+            for rel_path in delete_unique
+            if self._remove_working_tree_path(rel_path) or rel_path in untracked_remove
+        ]
+
+        return DiscardResult(
+            restored_paths=tuple(restore_unique),
+            removed_paths=tuple(dict.fromkeys(removed_paths)),
+        )

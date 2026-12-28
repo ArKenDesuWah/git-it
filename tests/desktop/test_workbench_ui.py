@@ -498,3 +498,78 @@ def test_playnite_style_user_controlled_sync_and_status_cache(
     assert set(inspected) == {"aaa-one"}
     assert len(window2.portfolio_panel.cached_summaries()) == 3
     window2.close()
+
+
+def test_discard_changes_confirmation_cancel_and_confirm_flow(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    from gitit.desktop.main_window import _format_discard_prompt
+    from gitit.git_ops import ChangedFile
+
+    title, body = _format_discard_prompt(
+        [
+            ChangedFile(" ", "M", "hello.py"),
+            ChangedFile("?", "?", "scratch.tmp"),
+        ]
+    )
+    assert title == "放棄 2 個檔案的變更"
+    assert "還原至上次 Commit (HEAD)" in body
+    assert "hello.py" in body
+    assert "從磁碟永久刪除" in body
+    assert "scratch.tmp" in body
+
+    ws_root = tmp_path / "projects"
+    repo = ws_root / "cat" / "demo-discard"
+    _create_sample_repo(repo, dirty=True)
+    (repo / "scratch.tmp").write_text("temp\n", encoding="utf-8")
+
+    decisions: list[bool] = [False, True, True]
+    prompted: list[list[str]] = []
+
+    def fake_confirm(files: Any) -> bool:
+        prompted.append([item.path for item in files])
+        return decisions.pop(0)
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
+    )
+    window = DevManagerWindow(
+        config=cfg,
+        config_path=tmp_path / "workspace.json",
+        confirm_discard=fake_confirm,
+    )
+    qtbot.addWidget(window)
+    assert window.select_project_by_path(repo) is True
+    qtbot.waitUntil(lambda: window.changes_view.file_list.count() == 2, timeout=4000)
+
+    # Select hello.py so diff preview loads and discard_file_btn becomes visible
+    hello_row = next(
+        idx
+        for idx in range(window.changes_view.file_list.count())
+        if "hello.py" in (window.changes_view.file_list.item(idx).text())
+    )
+    window.changes_view.file_list.setCurrentRow(hello_row)
+    qtbot.waitUntil(
+        lambda: not window.changes_view.discard_file_btn.isHidden(),
+        timeout=4000,
+    )
+
+    # 1. Cancel discard -> file stays dirty
+    window.changes_view.discard_file_btn.click()
+    assert prompted == [["hello.py"]]
+    assert (repo / "hello.py").read_text(encoding="utf-8") == "print('v2')\n"
+
+    # 2. Confirm single-file discard -> hello.py reverts to v1, scratch.tmp untouched
+    window.changes_view.discard_file_btn.click()
+    qtbot.waitUntil(lambda: len(window.active_changes) == 1, timeout=4000)
+    assert (repo / "hello.py").read_text(encoding="utf-8") == "print('v1')\n"
+    assert (repo / "scratch.tmp").is_file()
+
+    # 3. Discard remaining untracked file -> working tree clean and diff button hides
+    assert window.discard_changes(list(window.active_changes)) is True
+    qtbot.waitUntil(lambda: len(window.active_changes) == 0, timeout=4000)
+    assert not (repo / "scratch.tmp").exists()
+    assert window.changes_view.discard_file_btn.isHidden() is True
+    assert window.changes_view.discard_menu_btn.isEnabled() is False
+    window.close()

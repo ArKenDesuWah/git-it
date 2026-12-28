@@ -63,6 +63,7 @@ from gitit.git_ops import (
     ChangedFile,
     CommitDetail,
     CommitEntry,
+    DiscardResult,
     FileDiffPreview,
     GitClient,
     PullResult,
@@ -223,6 +224,82 @@ class ProjectSnapshot:
     commits: tuple[CommitEntry, ...]
 
 
+def _format_self_restart_prompt(
+    result: SelfUpdateResult | None,
+    running_sessions: Sequence[RunningInlineSession],
+    *,
+    force_sync: bool = False,
+) -> tuple[str, str]:
+    """Build `(window_title, body_text)` for the pre-restart confirmation dialog."""
+    sections: list[str] = []
+    if result is not None and not force_sync:
+        title = "gitit 已拉取最新更新"
+        short_before = result.head_before[:7] if result.head_before else "?"
+        short_after = result.head_after[:7] if result.head_after else "?"
+        lines = [
+            f"已成功更新至最新版本：{short_before} → {short_after}"
+            f"（共變更 {len(result.changed_files)} 個檔案）"
+        ]
+        if result.changed_files:
+            preview = list(result.changed_files[:5])
+            lines.extend(f"  • {path}" for path in preview)
+            extra = len(result.changed_files) - len(preview)
+            if extra > 0:
+                lines.append(f"  … 另有 {extra} 個檔案")
+        if result.needs_sync:
+            lines.append("• 偵測到相依套件變更，重啟前會自動在背景執行 uv sync。")
+        sections.append("\n".join(lines))
+    else:
+        title = "確認同步套件並重啟 gitit"
+        sections.append("即將關閉視窗，在背景執行 uv sync 同步相依套件後自動重新啟動 gitit。")
+
+    if running_sessions:
+        proc_lines = [f"• {s.project_name}: {s.command} (PID {s.pid})" for s in running_sessions]
+        sections.append(
+            f"目前有 {len(running_sessions)} 個專案的 Live Output 仍在執行中：\n"
+            + "\n".join(proc_lines)
+            + "\n重啟 gitit 會直接終止這些 Live Output 行程樹並釋放對應的 Port。"
+        )
+
+    sections.append("外部終端機與背景 Dock 啟動的獨立服務不受影響，會持續運作。")
+    sections.append("是否立即關閉並自動重啟 gitit？")
+    return title, "\n\n".join(sections)
+
+
+def _format_discard_prompt(files: Sequence[ChangedFile]) -> tuple[str, str]:
+    """Build `(window_title, body_text)` for the GitHub Desktop-style Discard confirmation."""
+    will_remove = [
+        item.display_path for item in files if item.is_untracked or item.index_status in ("A", "C")
+    ]
+    will_restore = [
+        item.display_path
+        for item in files
+        if not (item.is_untracked or item.index_status in ("A", "C"))
+    ]
+
+    title = "放棄變更" if len(files) == 1 else f"放棄 {len(files)} 個檔案的變更"
+    sections: list[str] = []
+
+    if will_restore:
+        shown = will_restore[:8]
+        lines = [f"以下 {len(will_restore)} 個已追蹤檔案將還原至上次 Commit (HEAD)："]
+        lines.extend(f"  • {path}" for path in shown)
+        if len(will_restore) > len(shown):
+            lines.append(f"  … 另有 {len(will_restore) - len(shown)} 個檔案")
+        sections.append("\n".join(lines))
+
+    if will_remove:
+        shown = will_remove[:8]
+        lines = [f"以下 {len(will_remove)} 個未追蹤／新增檔案將從磁碟永久刪除："]
+        lines.extend(f"  • {path}" for path in shown)
+        if len(will_remove) > len(shown):
+            lines.append(f"  … 另有 {len(will_remove) - len(shown)} 個檔案")
+        sections.append("\n".join(lines))
+
+    sections.append("此操作無法透過 Git 復原，確定要放棄這些變更嗎？")
+    return title, "\n\n".join(sections)
+
+
 class DevManagerWindow(QMainWindow):
     """Master Dev Manager desktop window with Game Library Card Wall & Hero Stage."""
 
@@ -242,6 +319,10 @@ class DevManagerWindow(QMainWindow):
         start_in_tray: bool = False,
         force_tray: bool = False,
         confirm_close_running: Callable[[Sequence[RunningInlineSession]], bool] | None = None,
+        confirm_self_restart: (
+            Callable[[SelfUpdateResult | None, Sequence[RunningInlineSession]], bool] | None
+        ) = None,
+        confirm_discard: Callable[[Sequence[ChangedFile]], bool] | None = None,
         self_repo_dir: Path | None = None,
         self_restart_spawner: Callable[..., tuple[bool, str | None]] = spawn_self_restart_helper,
         parent: QWidget | None = None,
@@ -270,6 +351,8 @@ class DevManagerWindow(QMainWindow):
         self._quit_requested = False
         self._skip_close_running_confirm = False
         self._confirm_close_running = confirm_close_running
+        self._confirm_self_restart = confirm_self_restart
+        self._confirm_discard = confirm_discard
         self._self_repo_dir = self_repo_dir if self_repo_dir is not None else detect_self_repo_dir()
         self._self_restart_spawner = self_restart_spawner
         self._self_update_busy = False
@@ -742,6 +825,7 @@ class DevManagerWindow(QMainWindow):
         self.changes_view.file_selected.connect(self._on_changed_file_selected)
         self.changes_view.commit_requested.connect(self._on_commit_requested)
         self.changes_view.ignore_requested.connect(self._on_ignore_requested)
+        self.changes_view.discard_requested.connect(self._on_discard_requested)
         self._changes_stack.addWidget(self._non_git_changes_label)
         self._changes_stack.addWidget(self.changes_view)
 
@@ -912,10 +996,12 @@ class DevManagerWindow(QMainWindow):
 
         if force_sync_restart:
             running = self.scripts_env_view.running_inline_sessions()
-            if running:
-                confirmer = self._confirm_close_running or self._prompt_close_running_inline
-                if not confirmer(running):
-                    return False
+            if not self._confirm_before_self_restart(
+                result=None,
+                running=running,
+                force_sync=True,
+            ):
+                return False
             return self._launch_self_restart(
                 needs_sync=True,
                 message="正在背景執行 uv sync 並重啟 gitit…",
@@ -942,14 +1028,16 @@ class DevManagerWindow(QMainWindow):
                 self.show_banner(result.message, tone="success")
                 return
             running = self.scripts_env_view.running_inline_sessions()
-            if running:
-                confirmer = self._confirm_close_running or self._prompt_close_running_inline
-                if not confirmer(running):
-                    self.show_banner(
-                        "已拉取 gitit 更新；稍後手動重開 gitit 即可套用。",
-                        tone="info",
-                    )
-                    return
+            if not self._confirm_before_self_restart(
+                result=result,
+                running=running,
+                force_sync=False,
+            ):
+                self.show_banner(
+                    "已拉取 gitit 更新；稍後手動重開 gitit 即可套用。",
+                    tone="info",
+                )
+                return
             self._launch_self_restart(needs_sync=result.needs_sync, message=result.message)
 
         def _on_err(exc: Exception) -> None:
@@ -2043,6 +2131,60 @@ class DevManagerWindow(QMainWindow):
 
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
+    def _prompt_discard_changes(self, files: Sequence[ChangedFile]) -> bool:
+        title, body = _format_discard_prompt(files)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(title)
+        box.setText(body)
+        action_label = "放棄變更" if len(files) == 1 else f"放棄 {len(files)} 個變更"
+        discard_btn = box.addButton(action_label, QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is discard_btn
+
+    def _on_discard_requested(self, files: list[ChangedFile]) -> None:
+        self.discard_changes(files)
+
+    def discard_changes(self, files: Sequence[ChangedFile]) -> bool:
+        """Confirm and discard the specified working-tree/index changes asynchronously."""
+        entry = self._active_project
+        target_files = list(files)
+        if entry is None or self._busy or not target_files:
+            return False
+        confirmer = self._confirm_discard or self._prompt_discard_changes
+        if not confirmer(target_files):
+            return False
+
+        self._set_busy(True, action="discard")
+
+        def _worker() -> DiscardResult:
+            return self._git_factory(entry.path).discard_changes(target_files)
+
+        def _on_ok(result: DiscardResult) -> None:
+            self._set_busy(False)
+            parts: list[str] = []
+            if result.restored_paths:
+                parts.append(f"還原 {len(result.restored_paths)} 個檔案")
+            if result.removed_paths:
+                parts.append(f"刪除 {len(result.removed_paths)} 個未追蹤／新增檔案")
+            summary = "、".join(parts) if parts else "無變更需要還原"
+            self.show_banner(f"已放棄變更（{summary}）。", tone="success")
+            self.refresh_active_project()
+
+        def _on_err(exc: Exception) -> None:
+            self._set_busy(False)
+            self.show_banner(
+                f"放棄變更失敗：{exc}",
+                tone="error",
+                detail=getattr(exc, "stderr", "") or str(exc),
+            )
+
+        self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+        return True
+
     def _on_pull_clicked(self) -> None:
         entry = self._active_project
         summary = self._active_summary
@@ -2744,6 +2886,52 @@ class DevManagerWindow(QMainWindow):
         box.setEscapeButton(cancel_btn)
         box.exec()
         return box.clickedButton() is stop_btn
+
+    def _confirm_before_self_restart(
+        self,
+        *,
+        result: SelfUpdateResult | None,
+        running: Sequence[RunningInlineSession],
+        force_sync: bool,
+    ) -> bool:
+        if self._confirm_self_restart is not None:
+            return bool(self._confirm_self_restart(result, running))
+        if running and self._confirm_close_running is not None:
+            return bool(self._confirm_close_running(running))
+        return self._prompt_self_restart(
+            result=result,
+            running_sessions=running,
+            force_sync=force_sync,
+        )
+
+    def _prompt_self_restart(
+        self,
+        *,
+        result: SelfUpdateResult | None,
+        running_sessions: Sequence[RunningInlineSession],
+        force_sync: bool = False,
+    ) -> bool:
+        title, body = _format_self_restart_prompt(
+            result,
+            running_sessions,
+            force_sync=force_sync,
+        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning if running_sessions else QMessageBox.Icon.Information)
+        box.setWindowTitle(title)
+        box.setText(body)
+        if running_sessions:
+            restart_btn = box.addButton(
+                "結束行程並立即重啟", QMessageBox.ButtonRole.DestructiveRole
+            )
+        else:
+            restart_btn = box.addButton("立即重啟套用", QMessageBox.ButtonRole.AcceptRole)
+        later_label = "取消" if force_sync else "稍後手動重開"
+        cancel_btn = box.addButton(later_label, QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn if running_sessions else restart_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is restart_btn
 
     def _on_inline_process_state_changed(
         self,

@@ -155,6 +155,7 @@ class ChangesView(QWidget):
     file_selected = Signal(object)  # ChangedFile
     commit_requested = Signal(list, str)  # selected_paths: list[str], commit_message: str
     ignore_requested = Signal(str)  # relative pattern to append to .gitignore
+    discard_requested = Signal(list)  # list[ChangedFile]
 
     def __init__(self, tokens: ThemeTokens, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -192,9 +193,18 @@ class ChangesView(QWidget):
         unselect_all_btn = QPushButton("全不選")
         unselect_all_btn.setProperty("variant", "link")
         unselect_all_btn.clicked.connect(lambda: self._set_all_checked(False))
+
+        self.discard_menu_btn = QPushButton("放棄…")
+        self.discard_menu_btn.setProperty("variant", "link")
+        self.discard_menu_btn.setToolTip("放棄已勾選或全部的變更（含確認視窗）")
+        self._discard_menu = QMenu(self.discard_menu_btn)
+        self._discard_menu.aboutToShow.connect(self._populate_discard_menu)
+        self.discard_menu_btn.setMenu(self._discard_menu)
+
         files_header.addWidget(select_all_btn)
         files_header.addWidget(tracked_only_btn)
         files_header.addWidget(unselect_all_btn)
+        files_header.addWidget(self.discard_menu_btn)
         left_layout.addLayout(files_header)
 
         self._clean_label = QLabel("目前工作目錄乾淨，沒有未提交的變更。")
@@ -305,6 +315,12 @@ class ChangesView(QWidget):
         diff_header.addWidget(self._diff_path_label)
         diff_header.addWidget(self._diff_badge)
         diff_header.addStretch(1)
+        self.discard_file_btn = QPushButton("↺ 放棄此檔案")
+        self.discard_file_btn.setProperty("variant", "danger")
+        self.discard_file_btn.setToolTip("放棄目前檢視檔案的變更（含確認視窗）")
+        self.discard_file_btn.setVisible(False)
+        self.discard_file_btn.clicked.connect(self._on_discard_current_clicked)
+        diff_header.addWidget(self.discard_file_btn)
         right_layout.addLayout(diff_header)
 
         self.diff_viewer = QPlainTextEdit()
@@ -395,9 +411,9 @@ class ChangesView(QWidget):
                 row.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
                 row.setData(_ROLE_CHANGED_FILE, item)
                 row.setToolTip(
-                    f"{item.display_path}\n右鍵可將 Untracked 檔案加入 .gitignore"
+                    f"{item.display_path}\n右鍵可放棄變更或將 Untracked 檔案加入 .gitignore"
                     if item.is_untracked
-                    else item.display_path
+                    else f"{item.display_path}\n右鍵可放棄此檔案的變更"
                 )
                 self.file_list.addItem(row)
                 if prev_current_path is not None and item.path == prev_current_path:
@@ -439,15 +455,19 @@ class ChangesView(QWidget):
         return changed if isinstance(changed, ChangedFile) else None
 
     def selected_paths(self) -> list[str]:
-        paths: list[str] = []
+        return [item.path for item in self.selected_changed_files()]
+
+    def selected_changed_files(self) -> list[ChangedFile]:
+        """Return checked ChangedFile entries in display order."""
+        items: list[ChangedFile] = []
         for idx in range(self.file_list.count()):
             item = self.file_list.item(idx)
             if item is None or item.checkState() != Qt.CheckState.Checked:
                 continue
             changed = item.data(_ROLE_CHANGED_FILE)
             if isinstance(changed, ChangedFile):
-                paths.append(changed.path)
-        return paths
+                items.append(changed)
+        return items
 
     def set_diff_loading(self, path: str) -> None:
         self._diff_path_label.setText(path)
@@ -479,15 +499,21 @@ class ChangesView(QWidget):
             if preview.is_truncated:
                 rendered += "\n\n# --- Diff output truncated at 256 KB ---"
 
+        has_curr = self.current_changed_file() is not None
         if self.diff_viewer.toPlainText() == rendered:
+            self.discard_file_btn.setVisible(has_curr)
+            self.discard_file_btn.setEnabled(not self._busy and has_curr)
             return
         scroll_v = self.diff_viewer.verticalScrollBar().value()
         self.diff_viewer.setPlainText(rendered)
         self.diff_viewer.verticalScrollBar().setValue(scroll_v)
+        self.discard_file_btn.setVisible(has_curr)
+        self.discard_file_btn.setEnabled(not self._busy and has_curr)
 
     def clear_diff_preview(self) -> None:
         self._diff_path_label.setText("選擇左側檔案以檢視 Unified Diff")
         self._diff_badge.setVisible(False)
+        self.discard_file_btn.setVisible(False)
         self.diff_viewer.clear()
 
     def clear_composer(self, *, reset_type: bool = False) -> None:
@@ -523,6 +549,25 @@ class ChangesView(QWidget):
             self._updating_list = False
         self._refresh_composer_state()
 
+    def _populate_discard_menu(self) -> None:
+        self._discard_menu.clear()
+        checked = self.selected_changed_files()
+        act_selected = self._discard_menu.addAction(
+            f"↺ 放棄已勾選的變更 ({len(checked)})…",
+            lambda items=list(checked): self.discard_requested.emit(items),
+        )
+        act_selected.setEnabled(not self._busy and len(checked) > 0)
+        act_all = self._discard_menu.addAction(
+            f"↺ 放棄全部變更 ({len(self._files)})…",
+            lambda items=list(self._files): self.discard_requested.emit(items),
+        )
+        act_all.setEnabled(not self._busy and len(self._files) > 0)
+
+    def _on_discard_current_clicked(self) -> None:
+        current = self.current_changed_file()
+        if current is not None and not self._busy:
+            self.discard_requested.emit([current])
+
     def _open_file_context_menu(self, pos: QPoint) -> None:
         item = self.file_list.itemAt(pos)
         if item is None:
@@ -532,6 +577,28 @@ class ChangesView(QWidget):
             return
 
         menu = QMenu(self)
+        act_one = menu.addAction(
+            f"↺ 放棄「{changed.display_path}」的變更…",
+            lambda target=changed: self.discard_requested.emit([target]),
+        )
+        act_one.setEnabled(not self._busy)
+
+        checked = self.selected_changed_files()
+        if 1 < len(checked) < len(self._files):
+            act_sel = menu.addAction(
+                f"↺ 放棄已勾選的 {len(checked)} 個檔案…",
+                lambda items=list(checked): self.discard_requested.emit(items),
+            )
+            act_sel.setEnabled(not self._busy)
+
+        if len(self._files) > 1:
+            act_all = menu.addAction(
+                f"↺ 放棄全部 {len(self._files)} 個變更…",
+                lambda items=list(self._files): self.discard_requested.emit(items),
+            )
+            act_all.setEnabled(not self._busy)
+
+        menu.addSeparator()
         if changed.is_untracked:
             menu.addAction(
                 f"將「{changed.path}」加入 .gitignore",
@@ -623,6 +690,9 @@ class ChangesView(QWidget):
         else:
             self.commit_btn.setText(f"Commit ({checked_count} files)   Ctrl+↵")
         self.commit_btn.setEnabled(can_commit)
+        self.discard_menu_btn.setEnabled(not self._busy and len(self._files) > 0)
+        has_curr = self.current_changed_file() is not None
+        self.discard_file_btn.setEnabled(not self._busy and has_curr)
 
     def _emit_commit(self) -> None:
         if not self.commit_btn.isEnabled():

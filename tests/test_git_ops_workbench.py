@@ -129,3 +129,87 @@ def test_append_to_gitignore_is_idempotent_and_preserves_newlines(tmp_path: Path
     _path3, added3 = git.append_to_gitignore("dist/")
     assert added3 is True
     assert path1.read_text(encoding="utf-8") == "*.log\ndist/\n"
+
+
+def test_discard_changes_restores_tracked_staged_deleted_renamed_and_removes_untracked(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from gitit.git_ops import ChangedFile
+
+    repo = tmp_path / "repo"
+    git = _init_repo(repo)
+    (repo / "mod_unstaged.txt").write_text("orig-u\n", encoding="utf-8")
+    (repo / "mod_staged.txt").write_text("orig-s\n", encoding="utf-8")
+    (repo / "mod_mm.txt").write_text("orig-mm\n", encoding="utf-8")
+    (repo / "del_unstaged.txt").write_text("orig-du\n", encoding="utf-8")
+    (repo / "del_staged.txt").write_text("orig-ds\n", encoding="utf-8")
+    (repo / "rename_old.txt").write_text("orig-ren\n", encoding="utf-8")
+    (repo / "keep_dirty.txt").write_text("orig-keep\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "🎉 init(init): initial commit")
+
+    # Prepare every Git change status simultaneously
+    (repo / "mod_unstaged.txt").write_text("dirty-u\n", encoding="utf-8")
+    (repo / "mod_staged.txt").write_text("dirty-s\n", encoding="utf-8")
+    _git(repo, "add", "mod_staged.txt")
+
+    (repo / "mod_mm.txt").write_text("staged-mm\n", encoding="utf-8")
+    _git(repo, "add", "mod_mm.txt")
+    (repo / "mod_mm.txt").write_text("worktree-mm\n", encoding="utf-8")
+
+    (repo / "del_unstaged.txt").unlink()
+    _git(repo, "rm", "del_staged.txt")
+    _git(repo, "mv", "rename_old.txt", "rename_new.txt")
+
+    (repo / "added_staged.txt").write_text("brand new staged\n", encoding="utf-8")
+    _git(repo, "add", "added_staged.txt")
+    (repo / "untracked.txt").write_text("brand new untracked\n", encoding="utf-8")
+
+    # Unrelated dirty file must remain completely untouched
+    (repo / "keep_dirty.txt").write_text("keep-me\n", encoding="utf-8")
+
+    changed = git.get_changed_files()
+    targets = [item for item in changed if item.path != "keep_dirty.txt"]
+    result = git.discard_changes(targets)
+
+    assert "mod_unstaged.txt" in result.restored_paths
+    assert "mod_staged.txt" in result.restored_paths
+    assert "mod_mm.txt" in result.restored_paths
+    assert "del_unstaged.txt" in result.restored_paths
+    assert "del_staged.txt" in result.restored_paths
+    assert "rename_old.txt" in result.restored_paths
+    assert "rename_new.txt" in result.removed_paths
+    assert "added_staged.txt" in result.removed_paths
+    assert "untracked.txt" in result.removed_paths
+
+    assert (repo / "mod_unstaged.txt").read_text(encoding="utf-8") == "orig-u\n"
+    assert (repo / "mod_staged.txt").read_text(encoding="utf-8") == "orig-s\n"
+    assert (repo / "mod_mm.txt").read_text(encoding="utf-8") == "orig-mm\n"
+    assert (repo / "del_unstaged.txt").read_text(encoding="utf-8") == "orig-du\n"
+    assert (repo / "del_staged.txt").read_text(encoding="utf-8") == "orig-ds\n"
+    assert (repo / "rename_old.txt").read_text(encoding="utf-8") == "orig-ren\n"
+    assert not (repo / "rename_new.txt").exists()
+    assert not (repo / "added_staged.txt").exists()
+    assert not (repo / "untracked.txt").exists()
+    assert (repo / "keep_dirty.txt").read_text(encoding="utf-8") == "keep-me\n"
+
+    remaining = git.get_changed_files()
+    assert [item.path for item in remaining] == ["keep_dirty.txt"]
+
+    # Unborn (0-commit) repository discards staged + untracked files cleanly
+    unborn_repo = tmp_path / "unborn"
+    unborn = _init_repo(unborn_repo)
+    (unborn_repo / "first.txt").write_text("staged\n", encoding="utf-8")
+    _git(unborn_repo, "add", "first.txt")
+    (unborn_repo / "temp.txt").write_text("untracked\n", encoding="utf-8")
+    unborn_res = unborn.discard_changes(unborn.get_changed_files())
+    assert set(unborn_res.removed_paths) == {"first.txt", "temp.txt"}
+    assert unborn.get_changed_files() == []
+
+    # Reject path traversal and .git internal targets
+    with pytest.raises(ValueError, match="穿越"):
+        git.discard_changes([ChangedFile("?", "?", "../outside.txt")])
+    with pytest.raises(ValueError, match="Git 內部目錄"):
+        git.discard_changes([ChangedFile("?", "?", ".git/config")])

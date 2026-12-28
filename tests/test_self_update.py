@@ -286,3 +286,118 @@ def test_main_window_self_update_button_and_running_guard(qtbot: Any, tmp_path: 
     assert restarts == [(repo, True)]
     assert window.isVisible() is False
     assert window.scripts_env_view.is_project_running(proj_dir) is False
+
+
+def test_format_self_restart_prompt_and_idle_confirmation(qtbot: Any, tmp_path: Path) -> None:
+    from gitit.desktop.main_window import DevManagerWindow, _format_self_restart_prompt
+    from gitit.desktop.scripts_env_view import RunningInlineSession
+    from gitit.platform.self_update import SelfUpdateResult
+    from gitit.workspace import AppearanceConfig, RootScanMode, WorkspaceConfig, WorkspaceRoot
+
+    # 1. Dependency update with >5 changed files and no running sessions
+    res = SelfUpdateResult(
+        ok=True,
+        updated=True,
+        needs_sync=True,
+        head_before="1111111abcdef",
+        head_after="2222222fedcba",
+        changed_files=tuple(f"src/file_{i}.py" for i in range(7)),
+        message="updated",
+    )
+    title, body = _format_self_restart_prompt(res, ())
+    assert title == "gitit 已拉取最新更新"
+    assert "1111111 → 2222222" in body
+    assert "共變更 7 個檔案" in body
+    assert "src/file_0.py" in body
+    assert "src/file_4.py" in body
+    assert "src/file_5.py" not in body
+    assert "… 另有 2 個檔案" in body
+    assert "uv sync" in body
+    assert "外部終端機與背景 Dock 啟動的獨立服務不受影響" in body
+    assert "Live Output 仍在執行中" not in body
+
+    # 2. Running Live Output sessions warning
+    sessions = [
+        RunningInlineSession(
+            project_key="demo",
+            project_name="demo-web",
+            command="npm run dev",
+            pid=4321,
+        )
+    ]
+    _, running_body = _format_self_restart_prompt(res, sessions)
+    assert "目前有 1 個專案的 Live Output 仍在執行中" in running_body
+    assert "demo-web: npm run dev (PID 4321)" in running_body
+    assert "終止這些 Live Output 行程樹並釋放對應的 Port" in running_body
+    assert "外部終端機與背景 Dock 啟動的獨立服務不受影響" in running_body
+
+    # 3. Force sync prompt
+    sync_title, sync_body = _format_self_restart_prompt(None, (), force_sync=True)
+    assert sync_title == "確認同步套件並重啟 gitit"
+    assert "uv sync" in sync_body
+    assert "外部終端機與背景 Dock 啟動的獨立服務不受影響" in sync_body
+
+    # 4. GUI: with NO running Live Output sessions, user still gets confirmation dialog
+    repo, _c_init, c_code, _c_deps = _init_self_repo_with_history(tmp_path)
+    targets = [c_code]
+
+    class FakeRemoteGitClient(GitClient):
+        def pull_ff_only(self, branch: str | None = None) -> PullResult:
+            nxt = targets.pop(0) if targets else None
+            if nxt is not None:
+                _git(self.cwd, "merge", "--ff-only", nxt)
+            return PullResult(ok=True, stdout="ok")
+
+    cfg = WorkspaceConfig(
+        roots=(
+            WorkspaceRoot(
+                id="r1",
+                path=str(tmp_path),
+                mode=RootScanMode.FLAT,
+                max_depth=1,
+            ),
+        ),
+        appearance=AppearanceConfig(refresh_on_focus=False, sync_portfolio_on_startup=False),
+    )
+    prompts: list[tuple[SelfUpdateResult | None, int]] = []
+    decisions: list[bool] = [False, True]
+    restarts: list[tuple[Path, bool]] = []
+
+    def fake_confirm(
+        update_result: SelfUpdateResult | None,
+        running_items: Any,
+    ) -> bool:
+        prompts.append((update_result, len(running_items)))
+        return decisions.pop(0)
+
+    def fake_spawner(repo_dir: Path, **kwargs: Any) -> tuple[bool, str | None]:
+        restarts.append((repo_dir, bool(kwargs.get("needs_sync"))))
+        return True, None
+
+    window = DevManagerWindow(
+        config=cfg,
+        config_path=tmp_path / "workspace.json",
+        git_factory=FakeRemoteGitClient,
+        self_repo_dir=repo,
+        self_restart_spawner=fake_spawner,
+        confirm_self_restart=fake_confirm,
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    # First pull: user chooses "稍後手動重開" -> no restart, window remains visible
+    assert window.trigger_self_update() is True
+    qtbot.waitUntil(lambda: not window._self_update_busy, timeout=5000)
+    assert len(prompts) == 1
+    assert prompts[0][0] is not None
+    assert prompts[0][0].updated is True
+    assert prompts[0][1] == 0
+    assert restarts == []
+    assert window.isVisible() is True
+
+    # Force sync restart: user confirms -> spawns restart helper and closes
+    assert window.trigger_self_update(force_sync_restart=True) is True
+    assert len(prompts) == 2
+    assert prompts[1] == (None, 0)
+    assert restarts == [(repo, True)]
+    assert window.isVisible() is False
