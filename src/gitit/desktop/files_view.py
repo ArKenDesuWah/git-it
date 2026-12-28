@@ -990,7 +990,7 @@ class FilesView(QWidget):
         self._stop_preview_movie()
         self.video_preview_card.cleanup()
         self.markdown_editor.cleanup_media()
-        self._runner.wait_for_done(1500)
+        self._runner.shutdown(1500)
 
     def _make_tree_item(self, node: FileNode, *, show_full_path: bool) -> QTreeWidgetItem:
         if node.is_dir:

@@ -3552,5 +3552,5 @@ class DevManagerWindow(QMainWindow):
         self.scripts_env_view.shutdown()
         self._persist_config()
         self._persist_status_cache()
-        self._runner.wait_for_done(2000)
+        self._runner.shutdown(2000)
         super().closeEvent(event)

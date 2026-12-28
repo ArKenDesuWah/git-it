@@ -413,6 +413,10 @@ class ProjectInitWizardDialog(QDialog):
 
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
+    def done(self, result: int) -> None:  # noqa: N802
+        self._runner.shutdown(timeout_ms=0)
+        super().done(result)
+
 
 class GitHubCloneDialog(QDialog):
     """Browse GitHub repositories or paste a clone URL and clone into a chosen folder."""
@@ -630,6 +634,10 @@ class GitHubCloneDialog(QDialog):
 
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
+    def done(self, result: int) -> None:  # noqa: N802
+        self._runner.shutdown(timeout_ms=0)
+        super().done(result)
+
 
 class GlobalUvToolsDialog(QDialog):
     """Inspect, upgrade, and uninstall globally installed `uv tool` packages."""
@@ -776,6 +784,10 @@ class GlobalUvToolsDialog(QDialog):
             self._set_busy(False, f"{label} 失敗：{exc}")
 
         self._runner.submit(fn, on_success=_on_ok, on_error=_on_err)
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self._runner.shutdown(timeout_ms=0)
+        super().done(result)
 
 
 class DevPortsDialog(QDialog):
@@ -982,3 +994,7 @@ class DevPortsDialog(QDialog):
             self._set_busy(False, f"全部釋放失敗：{exc}")
 
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
+
+    def done(self, result: int) -> None:  # noqa: N802
+        self._runner.shutdown(timeout_ms=0)
+        super().done(result)

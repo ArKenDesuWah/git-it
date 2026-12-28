@@ -1963,7 +1963,7 @@ class ScriptsEnvView(QWidget):
     def shutdown(self) -> None:
         for session in list(self._sessions.values()):
             self._stop_session_process(session)
-        self._runner.wait_for_done(1500)
+        self._runner.shutdown(1500)
 
     def _emit_run_in_terminal(self, command: list[str]) -> None:
         if self._project_dir is not None:
