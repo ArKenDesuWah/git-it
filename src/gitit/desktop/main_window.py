@@ -361,6 +361,12 @@ class DevManagerWindow(QMainWindow):
         self._confirm_discard = confirm_discard
         self._confirm_routine_alerts = confirm_routine_alerts
         self._self_repo_dir = self_repo_dir if self_repo_dir is not None else detect_self_repo_dir()
+        self._startup_self_head: str | None = None
+        if self._self_repo_dir is not None:
+            try:
+                self._startup_self_head = git_factory(self._self_repo_dir).get_head_hash()
+            except Exception:
+                self._startup_self_head = None
         self._self_restart_spawner = self_restart_spawner
         self._self_update_busy = False
         self._alive_statuses: dict[str, AliveStatus] = {}
@@ -1024,8 +1030,14 @@ class DevManagerWindow(QMainWindow):
         self.self_update_btn.setEnabled(False)
         self.self_update_btn.setText("更新中…")
 
+        startup_head = self._startup_self_head
+
         def _worker() -> SelfUpdateResult:
-            return pull_self_update(repo_dir, git_factory=self._git_factory)
+            return pull_self_update(
+                repo_dir,
+                startup_head=startup_head,
+                git_factory=self._git_factory,
+            )
 
         def _restore_btn() -> None:
             self._self_update_busy = False

@@ -401,3 +401,69 @@ def test_format_self_restart_prompt_and_idle_confirmation(qtbot: Any, tmp_path: 
     assert prompts[1] == (None, 0)
     assert restarts == [(repo, True)]
     assert window.isVisible() is False
+
+
+def test_pull_self_update_detects_repo_ahead_of_startup_head(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    from gitit.desktop.main_window import DevManagerWindow
+    from gitit.workspace import AppearanceConfig, RootScanMode, WorkspaceConfig, WorkspaceRoot
+
+    repo, c_init, c_code, c_deps = _init_self_repo_with_history(tmp_path)
+
+    class NoOpPullClient(GitClient):
+        def pull_ff_only(self, branch: str | None = None) -> PullResult:
+            return PullResult(ok=True, stdout="Already up to date.")
+
+    # Simulate external git pull advancing repo from c_init -> c_deps while gitit stayed open
+    _git(repo, "merge", "--ff-only", c_deps)
+
+    res = pull_self_update(repo, startup_head=c_init, git_factory=NoOpPullClient)
+    assert res.ok is True
+    assert res.updated is True
+    assert res.needs_sync is True
+    assert res.head_before == c_init
+    assert res.head_after == c_deps
+    assert "pyproject.toml" in res.changed_files
+    assert "已有較新版本" in res.message
+
+    # Same startup_head as current HEAD -> truly up to date
+    res_same = pull_self_update(repo, startup_head=c_deps, git_factory=NoOpPullClient)
+    assert res_same.ok is True
+    assert res_same.updated is False
+
+    # GUI integration: start window at c_init, advance repo externally to c_code, click update
+    _git(repo, "reset", "--hard", c_init)
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(tmp_path), mode=RootScanMode.FLAT, max_depth=1),),
+        appearance=AppearanceConfig(refresh_on_focus=False, sync_portfolio_on_startup=False),
+    )
+    prompted: list[Any] = []
+    restarts: list[tuple[Path, bool]] = []
+    window = DevManagerWindow(
+        config=cfg,
+        config_path=tmp_path / "workspace.json",
+        git_factory=NoOpPullClient,
+        self_repo_dir=repo,
+        self_restart_spawner=lambda d, **kw: (
+            restarts.append((d, bool(kw.get("needs_sync")))),
+            (True, None),
+        )[1],
+        confirm_self_restart=lambda result, _sessions: (prompted.append(result), True)[1],
+    )
+    qtbot.addWidget(window)
+    window.show()
+    assert window._startup_self_head == c_init
+
+    # Externally advance repo while window is open
+    _git(repo, "merge", "--ff-only", c_code)
+    assert window.trigger_self_update() is True
+    qtbot.waitUntil(lambda: len(restarts) == 1, timeout=5000)
+    assert len(prompted) == 1
+    assert prompted[0] is not None
+    assert prompted[0].updated is True
+    assert prompted[0].head_before == c_init
+    assert prompted[0].head_after == c_code
+    assert restarts == [(repo, False)]
+    assert window.isVisible() is False

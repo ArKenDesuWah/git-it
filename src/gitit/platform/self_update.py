@@ -71,6 +71,7 @@ def is_running_from_project_venv(
 def pull_self_update(
     repo_dir: Path,
     *,
+    startup_head: str | None = None,
     git_factory: Callable[[Path], GitClient] = GitClient,
 ) -> SelfUpdateResult:
     """Safely fast-forward pull `origin/<branch>` for `repo_dir` without rebasing or stashing."""
@@ -123,29 +124,37 @@ def pull_self_update(
         )
 
     head_after = git.get_head_hash() or head_before
-    if head_before == head_after:
+    baseline = (startup_head or "").strip() or head_before
+    if head_after == baseline:
         return SelfUpdateResult(
             ok=True,
             updated=False,
             needs_sync=False,
-            head_before=head_before,
+            head_before=baseline,
             head_after=head_after,
             message="gitit 已是最新版本，無需重啟。",
         )
 
-    changed = git.get_changed_files_between(head_before, head_after)
+    changed = git.get_changed_files_between(baseline, head_after)
     needs_sync = any(Path(rel).name in _DEPENDENCY_FILES for rel in changed)
-    short_before = head_before[:7] if head_before else "?"
+    short_before = baseline[:7] if baseline else "?"
     short_after = head_after[:7] if head_after else "?"
     sync_note = "（偵測到相依套件變更，將自動執行 uv sync）" if needs_sync else ""
+    if head_before == head_after:
+        message = (
+            f"本機 gitit 倉庫已有較新版本（{short_before} → {short_after}），"
+            f"重啟即可套用。{sync_note}"
+        )
+    else:
+        message = f"已拉取 gitit 更新（{short_before} → {short_after}），正在重啟…{sync_note}"
     return SelfUpdateResult(
         ok=True,
         updated=True,
         needs_sync=needs_sync,
-        head_before=head_before,
+        head_before=baseline,
         head_after=head_after,
         changed_files=changed,
-        message=f"已拉取 gitit 更新（{short_before} → {short_after}），正在重啟…{sync_note}",
+        message=message,
     )
 
 
