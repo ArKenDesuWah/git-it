@@ -207,6 +207,12 @@ class SettingsDialog(QDialog):
         )
         self._startup_sync_check.setChecked(self._base_config.appearance.sync_portfolio_on_startup)
         form.addRow("", self._startup_sync_check)
+
+        self._close_to_tray_check = QCheckBox(
+            "啟用系統匣常駐模式（關閉視窗時縮小至系統匣，可獨立作為 Application Dock 使用）"
+        )
+        self._close_to_tray_check.setChecked(self._base_config.appearance.close_to_tray)
+        form.addRow("", self._close_to_tray_check)
         layout.addLayout(form)
 
         note = QFrame()
@@ -462,10 +468,11 @@ class SettingsDialog(QDialog):
                 pwsh_fallback=self._base_config.tools.pwsh_fallback,
             ),
             appearance=AppearanceConfig(
-                active_theme_id=str(self._theme_combo.currentData() or "workbench-dark"),
+                active_theme_id=str(self._theme_combo.currentData() or "twilight-forge"),
                 external_theme_pack_path=pack_raw,
                 refresh_on_focus=self._focus_refresh_check.isChecked(),
                 sync_portfolio_on_startup=self._startup_sync_check.isChecked(),
+                close_to_tray=self._close_to_tray_check.isChecked(),
             ),
             ui_state=self._base_config.ui_state,
         )

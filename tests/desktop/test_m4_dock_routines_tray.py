@@ -1,0 +1,186 @@
+"""pytest-qt tests for M4: Application Dock, Named Routines, IPC & Opt-in System Tray."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from gitit.desktop.main_window import DevManagerWindow
+from gitit.desktop.routine_dialog import RoutineEditorDialog
+from gitit.routines_ops import AliveStatus
+from gitit.workspace import (
+    AppearanceConfig,
+    RootScanMode,
+    RoutineDef,
+    RoutineItemDef,
+    WorkspaceConfig,
+    WorkspaceRoot,
+    discover_workspace,
+    normalize_project_key,
+)
+
+
+def test_routine_editor_dialog_creates_and_updates_named_routines(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    p_alpha = ws / "cat" / "alpha-app"
+    p_beta = ws / "cat" / "beta-app"
+    p_gamma = ws / "cat" / "gamma-app"
+    for p, name in ((p_alpha, "alpha-app"), (p_beta, "beta-app"), (p_gamma, "gamma-app")):
+        p.mkdir(parents=True)
+        (p / "pyproject.toml").write_text(
+            f'[project]\nname = "{name}"\nversion = "0.1.0"\n'
+            f'[project.scripts]\n{name} = "{name.replace("-", "_")}:main"\n',
+            encoding="utf-8",
+        )
+    k_alpha, k_beta, k_gamma = (normalize_project_key(p) for p in (p_alpha, p_beta, p_gamma))
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws), mode=RootScanMode.CATEGORIZED),)
+    )
+    scan = discover_workspace(cfg)
+
+    dlg = RoutineEditorDialog(cfg, scan.projects)
+    qtbot.addWidget(dlg)
+
+    # Task 1: Sync-only routine (alpha-app)
+    r_sync = dlg.create_routine("Daily Sync")
+    assert r_sync is not None
+    assert r_sync.id == "daily-sync"
+    assert dlg.set_project_sync(k_alpha, True) is True
+
+    # Task 2: Open-only routine (beta-app)
+    r_open = dlg.create_routine("Start Apps")
+    assert r_open is not None
+    assert r_open.id == "start-apps"
+    assert dlg.set_project_open(k_beta, True, alive_match="beta-app") is True
+
+    # Task 3: Combined routine (includes Daily Sync + Start Apps + extra mixed item gamma-app)
+    r_all = dlg.create_routine("Morning Flow")
+    assert r_all is not None
+    assert r_all.id == "morning-flow"
+    dlg.set_included_routines(["daily-sync", "start-apps"])
+    assert dlg.set_project_sync(k_gamma, True) is True
+    assert dlg.set_project_open(k_gamma, True, in_terminal=True) is True
+
+    routines = dlg.result_routines()
+    assert len(routines) == 3
+
+    by_id = {r.id: r for r in routines}
+    assert by_id["daily-sync"].items[0].sync_git is True
+    assert by_id["daily-sync"].items[0].launch_enabled is False
+    assert by_id["start-apps"].items[0].sync_git is False
+    assert by_id["start-apps"].items[0].launch_enabled is True
+    assert by_id["start-apps"].items[0].alive_match == "beta-app"
+    assert by_id["morning-flow"].include_routines == ("daily-sync", "start-apps")
+    assert len(by_id["morning-flow"].items) == 1
+    assert by_id["morning-flow"].items[0].project_key == k_gamma
+
+    # Verify LibraryHomeView routine bar badges & smart Sync button enablement
+    window = DevManagerWindow(
+        config=WorkspaceConfig(
+            roots=cfg.roots,
+            routines=routines,
+        ),
+        config_path=tmp_path / "workspace.json",
+    )
+    qtbot.addWidget(window)
+    lv = window.library_view
+    # Select Open-only routine -> Sync button disabled, Run button enabled
+    open_idx = lv.routine_combo.findData("start-apps")
+    assert open_idx >= 0
+    lv.routine_combo.setCurrentIndex(open_idx)
+    assert "▶1" in lv.routine_combo.currentText()
+    assert lv._sync_routine_btn.isEnabled() is False
+    assert lv._run_routine_btn.isEnabled() is True
+
+    # Select Combined routine -> both Sync & Run enabled with merged counts (↻2 · ▶2)
+    all_idx = lv.routine_combo.findData("morning-flow")
+    assert all_idx >= 0
+    lv.routine_combo.setCurrentIndex(all_idx)
+    assert "↻2" in lv.routine_combo.currentText()
+    assert "▶2" in lv.routine_combo.currentText()
+    assert lv._sync_routine_btn.isEnabled() is True
+    assert lv._run_routine_btn.isEnabled() is True
+    window.close()
+
+
+def test_running_filter_and_ipc_routine_commands(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    p1 = ws / "cat" / "alpha-app"
+    p2 = ws / "cat" / "beta-app"
+    for p in (p1, p2):
+        p.mkdir(parents=True)
+        (p / "pyproject.toml").write_text("[project]\nname='p'\n", encoding="utf-8")
+
+    k1 = normalize_project_key(p1)
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws), mode=RootScanMode.CATEGORIZED),),
+        routines=(
+            RoutineDef(
+                id="daily",
+                name="Daily",
+                items=(RoutineItemDef(project_key=k1, sync_git=False, launch_enabled=False),),
+            ),
+        ),
+    )
+    window = DevManagerWindow(config=cfg, config_path=tmp_path / "workspace.json")
+    qtbot.addWidget(window)
+
+    assert window.library_view.selected_routine_id() == "daily"
+
+    # Running filter shows only alive projects
+    window.library_view.set_alive_statuses(
+        {k1: AliveStatus(alive=True, pid=1234, matched_by="tracked_pid")}
+    )
+    window.library_view.set_filter("running")
+    assert window.library_view.visible_project_keys() == [k1]
+    window.library_view.set_filter("all")
+
+    # IPC accepts known routine and rejects unknown routine
+    assert window.handle_ipc_command({"command": "sync_routine", "name": "daily"}) is True
+    assert window.handle_ipc_command({"command": "run_routine", "name": "missing"}) is False
+    window.request_quit()
+
+
+def test_opt_in_system_tray_hide_restore_and_explicit_quit(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    # Default close_to_tray=False keeps tray inactive
+    w_off = DevManagerWindow(
+        config=WorkspaceConfig(),
+        config_path=tmp_path / "ws_off.json",
+        force_tray=True,
+    )
+    qtbot.addWidget(w_off)
+    assert w_off.is_tray_mode_active is False
+    w_off.close()
+
+    # Opt-in close_to_tray=True hides window on close() instead of terminating
+    w_tray = DevManagerWindow(
+        config=WorkspaceConfig(appearance=AppearanceConfig(close_to_tray=True)),
+        config_path=tmp_path / "ws_tray.json",
+        force_tray=True,
+    )
+    qtbot.addWidget(w_tray)
+    assert w_tray.is_tray_mode_active is True
+    w_tray.show()
+    qtbot.wait(30)
+    assert w_tray.isVisible() is True
+
+    w_tray.close()
+    assert w_tray.isVisible() is False
+    assert w_tray.is_tray_mode_active is True
+
+    # Tray toggle restores window
+    w_tray._toggle_window_visibility()
+    assert w_tray.isVisible() is True
+
+    # Explicit request_quit shuts down tray and exits cleanly
+    w_tray.request_quit()
+    assert w_tray.is_tray_mode_active is False

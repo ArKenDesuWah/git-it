@@ -119,7 +119,7 @@ def test_workbench_loads_repo_diffs_unstages_commits_and_switches_theme(
 
     qtbot.waitUntil(lambda: window.history_view.commit_list.count() == 2, timeout=4000)
     # Switch to History tab (commit detail loads lazily when History tab becomes visible)
-    window.tabs.setCurrentIndex(1)
+    window.tabs.setCurrentWidget(window._history_stack)
     qtbot.waitUntil(
         lambda: "update greeting" in window.history_view.current_subject,
         timeout=4000,
@@ -205,8 +205,8 @@ def test_switching_project_resets_composer_filters_and_handles_gitignore(
 
     # Portfolio filter switching: Pinned shows only ccc-clean
     window.portfolio_panel.set_filter("pinned")
-    assert window.portfolio_panel.tree.topLevelItemCount() == 1
-    assert window.portfolio_panel.tree.topLevelItem(0).childCount() == 1
+    assert len(window.portfolio_panel.visible_project_keys()) == 1
+    assert window.portfolio_panel.visible_project_keys() == [normalize_project_key(clean_repo)]
     window.portfolio_panel.set_filter("all")
 
     # Ignoring scratch.tmp updates .gitignore and removes it from changes
@@ -384,14 +384,12 @@ def test_pinning_preserves_scroll_reorders_pinned_and_clicks_do_not_create_recen
     # Clicking/selecting projects must NOT record them as "recent" or create a RECENT group
     assert window.select_project_by_path(repos[1]) is True
     assert window.select_project_by_path(repos[5]) is True
-    top_labels = [
-        window.portfolio_panel.tree.topLevelItem(i).text(0)
-        for i in range(window.portfolio_panel.tree.topLevelItemCount())
-    ]
+    window.show_library_home()
+    top_labels = window.portfolio_panel.section_titles()
     assert all("RECENT" not in label for label in top_labels)
 
-    # Scroll down to the bottom of the portfolio tree before pinning a project
-    vbar = window.portfolio_panel.tree.verticalScrollBar()
+    # Scroll down to the bottom of the library card wall before pinning a project
+    vbar = window.portfolio_panel.scroll_area.verticalScrollBar()
     assert vbar.maximum() > 0
     vbar.setValue(vbar.maximum())
     scrolled_before = vbar.value()
@@ -402,7 +400,7 @@ def test_pinning_preserves_scroll_reorders_pinned_and_clicks_do_not_create_recen
     k17 = normalize_project_key(repos[17])
 
     window.portfolio_panel.pin_toggled.emit(k15, True)
-    # Pinning must NOT jump the sidebar scroll position back to the top (0)
+    # Pinning must NOT jump the library scroll position back to the top (0)
     assert vbar.value() >= max(1, scrolled_before - 80)
 
     window.portfolio_panel.pin_toggled.emit(k16, True)
@@ -467,7 +465,10 @@ def test_playnite_style_user_controlled_sync_and_status_cache(
     assert set(inspected) == {"aaa-one"}
     assert set(window.portfolio_panel.cached_summaries()) == {normalize_project_key(r1)}
 
-    # F5 / Refresh current project refreshes ONLY active project (still no mass re-fetch)
+    # Enter Project Stage so F5 refreshes ONLY active project (no Library-wide mass re-fetch)
+    assert window.select_project_by_path(r1) is True
+    qtbot.waitUntil(lambda: "aaa-one" in inspected, timeout=4000)
+    qtbot.wait(200)
     inspected.clear()
     window.refresh_current_project()
     qtbot.waitUntil(lambda: "aaa-one" in inspected, timeout=4000)

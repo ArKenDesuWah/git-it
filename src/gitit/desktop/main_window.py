@@ -1,30 +1,31 @@
-"""Main desktop window coordinating Portfolio, Git Workbench, Workers, Theme, and IPC."""
+"""Main desktop window: Full-Screen Game Library Card Wall + Project Hero Stage."""
 
 from __future__ import annotations
 
 import contextlib
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
-from PySide6.QtGui import QKeySequence, QMouseEvent, QShortcut
+from PySide6.QtGui import QKeySequence, QMouseEvent, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
+    QBoxLayout,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMenu,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
-    QSplitter,
     QStackedWidget,
     QTabWidget,
     QToolButton,
@@ -33,19 +34,29 @@ from PySide6.QtWidgets import (
 )
 
 from gitit.config import ConfigSnapshot, load_config
-from gitit.desktop.app_icon import build_app_icon, render_app_icon_pixmap
+from gitit.desktop.app_icon import (
+    build_app_icon,
+    ensure_app_icon_ico_file,
+    render_app_icon_pixmap,
+)
 from gitit.desktop.changes_view import ChangesView
 from gitit.desktop.dialogs import PublishOptions, PublishRepoDialog, WorkspaceRootDialog
 from gitit.desktop.files_view import FilesView
+from gitit.desktop.flow_layout import FlowLayout
 from gitit.desktop.history_view import HistoryFilter, HistoryView
+from gitit.desktop.library_home_view import LibraryHomeView
 from gitit.desktop.m2_dialogs import (
     GitHubCloneDialog,
     GlobalUvToolsDialog,
     ProjectInitWizardDialog,
 )
-from gitit.desktop.portfolio_panel import PortfolioPanel
-from gitit.desktop.scripts_env_view import ScriptsEnvView
+from gitit.desktop.overview_view import ProjectOverviewView
+from gitit.desktop.project_icon_renderer import render_project_icon_pixmap
+from gitit.desktop.routine_dialog import RoutineEditorDialog
+from gitit.desktop.scripts_env_view import RunningInlineSession, ScriptsEnvView
 from gitit.desktop.settings_dialog import SettingsDialog
+from gitit.desktop.toast_popup import ToastPopup
+from gitit.desktop.tray_controller import TrayController
 from gitit.desktop.workers import TaskRunner
 from gitit.git_ops import (
     ChangedFile,
@@ -58,6 +69,11 @@ from gitit.git_ops import (
     RepoSummary,
 )
 from gitit.github_api import GitHubClient
+from gitit.platform.app_identity import (
+    WindowsTaskbarBinding,
+    apply_windows_taskbar_icon,
+    release_windows_taskbar_icon,
+)
 from gitit.platform.launcher import (
     LaunchResult,
     open_file_in_editor,
@@ -67,9 +83,24 @@ from gitit.platform.launcher import (
     reveal_in_explorer,
     run_command_in_terminal,
 )
+from gitit.project_icons import resolve_project_icon
+from gitit.routines_ops import (
+    AliveStatus,
+    RoutineRunReport,
+    RoutineSyncReport,
+    check_all_projects_alive,
+    check_project_alive,
+    derive_alive_signature,
+    run_routine,
+    spawn_detached_project_command,
+    stop_tracked_project,
+    sync_routine,
+)
+from gitit.scripts_ops import ProjectScript
 from gitit.theme import (
-    WORKBENCH_DARK,
-    WORKBENCH_LIGHT,
+    BUILTIN_THEMES,
+    LAVENDER_ATELIER,
+    TWILIGHT_FORGE,
     ThemeTokens,
     compile_qss,
     load_theme_pack,
@@ -77,6 +108,8 @@ from gitit.theme import (
 )
 from gitit.workspace import (
     DEFAULT_CATEGORY,
+    DEFAULT_TEXT_ZOOM,
+    TEXT_ZOOM_STEP,
     CategoryDef,
     CustomScriptDef,
     ProjectEntry,
@@ -85,10 +118,21 @@ from gitit.workspace import (
     ToolsConfig,
     WorkspaceConfig,
     apply_config_to_projects,
+    assign_project_to_folder,
+    assign_projects_to_folder,
+    clamp_text_zoom,
+    create_project_folder,
+    delete_project_folder,
     detect_stack_tags,
     discover_workspace,
+    find_routine,
+    get_project_custom_icon,
     get_project_custom_scripts,
+    get_project_launch_pref,
+    get_project_script_labels,
     get_project_script_order,
+    get_project_script_prefer_terminal,
+    get_running_pids_path,
     get_status_cache_path,
     get_workspace_config_path,
     list_effective_categories,
@@ -96,13 +140,28 @@ from gitit.workspace import (
     load_workspace_config,
     normalize_project_key,
     record_recent_project,
+    rename_project_folder,
+    reorder_folder_projects,
     reorder_pinned_projects,
     save_status_cache,
     save_workspace_config,
+    set_folder_category,
+    set_folder_pinned,
+    set_items_pinned,
+    set_project_custom_icon,
     set_project_custom_scripts,
+    set_project_launch_pref,
     set_project_pinned,
+    set_project_script_label,
     set_project_script_order,
+    set_project_script_prefer_terminal,
+    set_projects_category,
+    set_projects_hidden,
 )
+from gitit.workspace import set_project_display_name as apply_project_display_name_override
+
+_LAUNCH_TARGET_DOCK = "__dock__"
+_LAUNCH_TARGET_EDITOR = "__editor__"
 
 
 class _MergedTitleBar(QFrame):
@@ -158,7 +217,7 @@ class ProjectSnapshot:
 
 
 class DevManagerWindow(QMainWindow):
-    """Master Dev Manager M1 desktop window."""
+    """Master Dev Manager desktop window with Game Library Card Wall & Hero Stage."""
 
     def __init__(
         self,
@@ -173,6 +232,9 @@ class DevManagerWindow(QMainWindow):
         editor_opener: Callable[[Path, ToolsConfig], LaunchResult] = open_in_editor,
         terminal_opener: Callable[..., LaunchResult] = open_in_terminal,
         explorer_opener: Callable[[Path], LaunchResult] = open_in_explorer,
+        start_in_tray: bool = False,
+        force_tray: bool = False,
+        confirm_close_running: Callable[[Sequence[RunningInlineSession]], bool] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -186,13 +248,19 @@ class DevManagerWindow(QMainWindow):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setWindowTitle("gitit — Master Dev Manager")
         self.setWindowIcon(build_app_icon())
-        self.resize(1380, 860)
-        self.setMinimumSize(1040, 680)
+        self.resize(1400, 880)
+        self.setMinimumSize(680, 520)
         self._resize_margin = 6
+        self._taskbar_binding: WindowsTaskbarBinding | None = None
         self.installEventFilter(self)
 
         self._config_path = config_path
         self._status_cache_path = get_status_cache_path(config_path)
+        self._pids_path = get_running_pids_path(config_path)
+        self._start_in_tray = start_in_tray
+        self._quit_requested = False
+        self._confirm_close_running = confirm_close_running
+        self._alive_statuses: dict[str, AliveStatus] = {}
         self._git_factory = git_factory
         self._github_client = github_client if github_client is not None else GitHubClient()
         self._config_loader = config_loader
@@ -222,9 +290,11 @@ class DevManagerWindow(QMainWindow):
         self._active_project: ProjectEntry | None = None
         self._active_summary: RepoSummary | None = None
         self._active_changes: list[ChangedFile] = []
+        self._active_commits: list[CommitEntry] = []
         self._last_snapshot: ProjectSnapshot | None = None
         self._pending_history_hash: str | None = None
         self._silent_diff_reload = False
+        self._suppress_scripts_refresh_sync = False
         self._busy = False
         self._busy_action: str | None = None
         self._manual_refresh_in_flight = False
@@ -245,16 +315,26 @@ class DevManagerWindow(QMainWindow):
         self._focus_timer.setInterval(500)
         self._focus_timer.timeout.connect(self._on_focus_refresh_timeout)
 
-        # Calm GitHub Desktop-style refresh hint: only update Refresh button label if >300ms
+        # Calm refresh hint: only update Refresh button label if >300ms
         self._refresh_hint_timer = QTimer(self)
         self._refresh_hint_timer.setSingleShot(True)
         self._refresh_hint_timer.setInterval(300)
         self._refresh_hint_timer.timeout.connect(self._show_refreshing_label)
 
+        self._tray = TrayController(self, force_enable=force_tray)
+        self._tray.toggle_window_requested.connect(self._toggle_window_visibility)
+        self._tray.show_window_requested.connect(self._focus_window)
+        self._tray.run_routine_requested.connect(self.run_routine_by_id)
+        self._tray.sync_routine_requested.connect(self.sync_routine_by_id)
+        self._tray.dock_launch_requested.connect(self.dock_launch_project)
+        self._tray.check_alive_requested.connect(self.refresh_alive_statuses)
+        self._tray.quit_requested.connect(self.request_quit)
+
         self._build_ui()
+        self._sync_tray_state()
         cache_snap = load_status_cache_snapshot(self._status_cache_path)
         self._last_synced_at = cache_snap.last_synced_at
-        self.portfolio_panel.preload_summaries(
+        self.library_view.preload_summaries(
             cache_snap.summaries,
             last_synced_at=cache_snap.last_synced_at,
         )
@@ -270,6 +350,17 @@ class DevManagerWindow(QMainWindow):
             select_path=initial_project,
             sync_badges=self._config.appearance.sync_portfolio_on_startup,
         )
+        if initial_project is not None and self._active_project is not None:
+            self._show_project_stage()
+        else:
+            self.show_library_home()
+
+    def _custom_icons_map(self) -> dict[str, str]:
+        return {
+            key: ov.custom_icon
+            for key, ov in self._config.project_overrides.items()
+            if ov.custom_icon
+        }
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -281,7 +372,7 @@ class DevManagerWindow(QMainWindow):
         # ==================== Merged Application + Window Title Bar ====================
         self._title_bar = _MergedTitleBar(self)
         top_layout = QHBoxLayout(self._title_bar)
-        top_layout.setContentsMargins(12, 0, 0, 0)
+        top_layout.setContentsMargins(14, 0, 0, 0)
         top_layout.setSpacing(8)
 
         brand_icon = QLabel()
@@ -289,11 +380,19 @@ class DevManagerWindow(QMainWindow):
         brand_icon.setFixedSize(20, 20)
         brand = QLabel("gitit")
         brand.setObjectName("brandTitle")
-        subtitle = QLabel("Dev Manager")
-        subtitle.setObjectName("mutedText")
+        self._crumb_label = QLabel("✦ LIBRARY")
+        self._crumb_label.setObjectName("crumbPill")
+        self._crumb_label.setMaximumWidth(260)
+        self.running_alert_btn = QToolButton()
+        self.running_alert_btn.setObjectName("runningAlertPill")
+        self.running_alert_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.running_alert_btn.setVisible(False)
+        self._running_alert_menu = QMenu(self.running_alert_btn)
+        self.running_alert_btn.setMenu(self._running_alert_menu)
         top_layout.addWidget(brand_icon)
         top_layout.addWidget(brand)
-        top_layout.addWidget(subtitle)
+        top_layout.addWidget(self._crumb_label)
+        top_layout.addWidget(self.running_alert_btn)
         top_layout.addStretch(1)
 
         self._uv_tools_btn = QPushButton("uv Tools")
@@ -302,8 +401,20 @@ class DevManagerWindow(QMainWindow):
         self._uv_tools_btn.clicked.connect(self.open_uv_tools_manager)
         top_layout.addWidget(self._uv_tools_btn)
 
-        self._theme_toggle_btn = QPushButton("Dark Theme")
+        self._theme_toggle_btn = QToolButton()
+        self._theme_toggle_btn.setText(self._tokens.name)
+        self._theme_toggle_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self._theme_toggle_btn.setToolTip(
+            "點擊切換深／淺 RPG Atelier 主題；點箭頭可選擇全部內建主題"
+        )
         self._theme_toggle_btn.clicked.connect(self.toggle_builtin_theme)
+        theme_menu = QMenu(self._theme_toggle_btn)
+        for tid, tkn in BUILTIN_THEMES.items():
+            theme_menu.addAction(
+                f"{tkn.name} ({tkn.mode})",
+                lambda _checked=False, chosen_id=tid: self._select_builtin_theme(chosen_id),
+            )
+        self._theme_toggle_btn.setMenu(theme_menu)
         top_layout.addWidget(self._theme_toggle_btn)
 
         settings_btn = QPushButton("Settings")
@@ -340,98 +451,172 @@ class DevManagerWindow(QMainWindow):
 
         outer.addWidget(self._title_bar)
 
-        # ==================== Status Banner (Retry & Expandable Detail) ====================
-        self._banner = QFrame()
-        self._banner.setObjectName("statusBanner")
-        self._banner.setVisible(False)
-        banner_outer = QVBoxLayout(self._banner)
-        banner_outer.setContentsMargins(14, 7, 14, 7)
-        banner_outer.setSpacing(6)
+        # ==================== Dual-Screen Stack: 0 = Card Wall, 1 = Hero Stage ====================
+        self._screen_stack = QStackedWidget()
+        outer.addWidget(self._screen_stack, 1)
 
-        banner_row = QHBoxLayout()
-        self._banner_label = QLabel("")
-        self._banner_label.setWordWrap(True)
-        self._retry_btn = QPushButton("重試")
-        self._retry_btn.setVisible(False)
-        self._retry_btn.clicked.connect(self._on_banner_retry)
-        self._detail_toggle_btn = QPushButton("詳情 ▾")
-        self._detail_toggle_btn.setVisible(False)
-        self._detail_toggle_btn.clicked.connect(self._toggle_banner_detail)
-        close_banner_btn = QPushButton("✕")
-        close_banner_btn.setFixedWidth(28)
-        close_banner_btn.clicked.connect(self._dismiss_banner)
-        banner_row.addWidget(self._banner_label, 1)
-        banner_row.addWidget(self._retry_btn)
-        banner_row.addWidget(self._detail_toggle_btn)
-        banner_row.addWidget(close_banner_btn)
-        banner_outer.addLayout(banner_row)
+        # Screen 0: Full-Screen 4-Column Game Library Card Wall
+        self.library_view = LibraryHomeView(self._tokens)
+        self.portfolio_panel = self.library_view
+        self.library_view.set_collapsed_categories(self._config.ui_state.collapsed_categories)
+        self.library_view.set_custom_icons(self._custom_icons_map())
+        self.library_view.project_selected.connect(self._on_portfolio_project_selected)
+        self.library_view.refresh_requested.connect(self.sync_portfolio)
+        self.library_view.sync_project_requested.connect(self._on_sync_single_project)
+        self.library_view.init_project_requested.connect(self.open_init_wizard)
+        self.library_view.clone_project_requested.connect(self.open_clone_dialog)
+        self.library_view.add_root_requested.connect(self._quick_add_root)
+        self.library_view.manage_settings_requested.connect(self.open_settings)
+        self.library_view.pin_toggled.connect(self._on_pin_toggled)
+        self.library_view.pinned_reordered.connect(self._on_pinned_reordered)
+        self.library_view.category_reassigned.connect(self._on_category_reassigned)
+        self.library_view.hide_requested.connect(self._on_hide_requested)
+        self.library_view.quick_open_requested.connect(self._on_quick_open_for_key)
+        self.library_view.collapsed_changed.connect(self._on_collapsed_changed)
+        self.library_view.change_icon_requested.connect(self._on_change_icon_for_key)
+        self.library_view.reset_icon_requested.connect(self._on_reset_icon_for_key)
+        self.library_view.rename_project_requested.connect(self._on_rename_project_for_key)
+        self.library_view.reset_project_name_requested.connect(self._on_reset_project_name_for_key)
+        self.library_view.run_routine_requested.connect(self.run_routine_by_id)
+        self.library_view.sync_routine_requested.connect(self.sync_routine_by_id)
+        self.library_view.manage_routines_requested.connect(self.open_routine_manager)
+        self.library_view.check_alive_requested.connect(self.refresh_alive_statuses)
+        self.library_view.dock_launch_requested.connect(self.dock_launch_project)
+        self.library_view.dock_stop_requested.connect(self.dock_stop_project)
+        self.library_view.folder_created_requested.connect(self._on_folder_created)
+        self.library_view.folder_renamed_requested.connect(self._on_folder_renamed)
+        self.library_view.folder_deleted_requested.connect(self._on_folder_deleted)
+        self.library_view.folder_pin_toggled.connect(self._on_folder_pin_toggled)
+        self.library_view.folder_category_reassigned.connect(self._on_folder_category_reassigned)
+        self.library_view.project_folder_assigned.connect(self._on_project_folder_assigned)
+        self.library_view.folder_projects_reordered.connect(self._on_folder_projects_reordered)
+        self.library_view.folder_view_changed.connect(self._on_folder_view_changed)
+        self.library_view.batch_pin_requested.connect(self._on_batch_pin_requested)
+        self.library_view.batch_folder_assigned.connect(self._on_batch_folder_assigned)
+        self.library_view.batch_category_reassigned.connect(self._on_batch_category_reassigned)
+        self.library_view.batch_hide_requested.connect(self._on_batch_hide_requested)
+        self.library_view.batch_sync_requested.connect(self._on_batch_sync_requested)
+        self._screen_stack.addWidget(self.library_view)
 
-        self._detail_viewer = QPlainTextEdit()
-        self._detail_viewer.setObjectName("errorDetailViewer")
-        self._detail_viewer.setReadOnly(True)
-        self._detail_viewer.setMaximumHeight(110)
-        self._detail_viewer.setVisible(False)
-        banner_outer.addWidget(self._detail_viewer)
-        outer.addWidget(self._banner)
+        # Screen 1: Dedicated Project Hero Stage
+        self._stage_page = QWidget()
+        stage_layout = QVBoxLayout(self._stage_page)
+        stage_layout.setContentsMargins(0, 0, 0, 0)
+        stage_layout.setSpacing(0)
 
-        # ==================== Body Splitter ====================
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        outer.addWidget(splitter, 1)
-
-        self.portfolio_panel = PortfolioPanel(self._tokens)
-        self.portfolio_panel.set_collapsed_categories(self._config.ui_state.collapsed_categories)
-        self.portfolio_panel.project_selected.connect(self._on_portfolio_project_selected)
-        self.portfolio_panel.refresh_requested.connect(self.sync_portfolio)
-        self.portfolio_panel.sync_project_requested.connect(self._on_sync_single_project)
-        self.portfolio_panel.init_project_requested.connect(self.open_init_wizard)
-        self.portfolio_panel.clone_project_requested.connect(self.open_clone_dialog)
-        self.portfolio_panel.add_root_requested.connect(self._quick_add_root)
-        self.portfolio_panel.manage_settings_requested.connect(self.open_settings)
-        self.portfolio_panel.pin_toggled.connect(self._on_pin_toggled)
-        self.portfolio_panel.pinned_reordered.connect(self._on_pinned_reordered)
-        self.portfolio_panel.category_reassigned.connect(self._on_category_reassigned)
-        self.portfolio_panel.hide_requested.connect(self._on_hide_requested)
-        self.portfolio_panel.quick_open_requested.connect(self._on_quick_open_for_key)
-        self.portfolio_panel.collapsed_changed.connect(self._on_collapsed_changed)
-        splitter.addWidget(self.portfolio_panel)
-
-        # Right side container
-        right_panel = QWidget()
-        right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
-
-        # Project Header Bar
+        # Hero Banner
         self._project_header = QFrame()
-        self._project_header.setObjectName("projectHeader")
-        header_layout = QHBoxLayout(self._project_header)
-        header_layout.setContentsMargins(18, 12, 18, 12)
-        header_layout.setSpacing(10)
+        self._project_header.setObjectName("stageHero")
+        self._hero_outer = QVBoxLayout(self._project_header)
+        self._hero_outer.setContentsMargins(24, 14, 24, 16)
+        self._hero_outer.setSpacing(12)
 
+        hero_nav_row = QHBoxLayout()
+        self.back_to_library_btn = QPushButton("← 專案總庫")
+        self.back_to_library_btn.setProperty("variant", "backPill")
+        self.back_to_library_btn.setToolTip("返回全螢幕專案卡片牆 (Alt+Left)")
+        self.back_to_library_btn.clicked.connect(self.show_library_home)
+        hero_nav_row.addWidget(self.back_to_library_btn)
+        hero_nav_row.addStretch(1)
+        self._hero_icon_source_caption = QLabel("")
+        self._hero_icon_source_caption.setObjectName("mutedText")
+        hero_nav_row.addWidget(self._hero_icon_source_caption)
+        self._hero_outer.addLayout(hero_nav_row)
+
+        self._hero_main_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self._hero_main_layout.setSpacing(16)
+
+        hero_identity_wrap = QWidget()
+        hero_identity_row = QHBoxLayout(hero_identity_wrap)
+        hero_identity_row.setContentsMargins(0, 0, 0, 0)
+        hero_identity_row.setSpacing(16)
+
+        # 76x76 Large Icon Squircle + corner edit button
+        icon_box = QWidget()
+        icon_box.setFixedSize(84, 84)
+        self._hero_icon_label = QLabel(icon_box)
+        self._hero_icon_label.setGeometry(0, 0, 76, 76)
+        self._hero_icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self._edit_icon_btn = QToolButton(icon_box)
+        self._edit_icon_btn.setObjectName("heroIconEditBtn")
+        self._edit_icon_btn.setText("✎")
+        self._edit_icon_btn.setGeometry(56, 56, 26, 26)
+        self._edit_icon_btn.setToolTip("更換或還原專案圖示（僅寫入本機 workspace.json）")
+        self._edit_icon_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        icon_menu = QMenu(self._edit_icon_btn)
+        icon_menu.addAction("🎨 選擇自訂圖示檔…", self._pick_custom_project_icon)
+        self._reset_icon_action = icon_menu.addAction(
+            "還原預設自動偵測圖示", self._reset_custom_project_icon
+        )
+        self._edit_icon_btn.setMenu(icon_menu)
+        hero_identity_row.addWidget(icon_box)
+
+        # Title + Badges + Git Status Row
         title_col = QVBoxLayout()
-        title_col.setSpacing(4)
+        title_col.setSpacing(6)
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
         self._project_title = QLabel("選擇一個專案開始")
-        self._project_title.setObjectName("projectTitle")
+        self._project_title.setObjectName("heroTitle")
+        self._project_title.setMinimumWidth(80)
+        self._rename_project_btn = QPushButton("✎")
+        self._rename_project_btn.setProperty("variant", "link")
+        self._rename_project_btn.setToolTip("重新命名專案顯示名稱（僅改顯示，不更動磁碟資料夾）")
+        self._rename_project_btn.setFixedWidth(26)
+        self._rename_project_btn.clicked.connect(self._prompt_rename_active_project)
+        self._stage_pin_btn = QPushButton("☆")
+        self._stage_pin_btn.setProperty("variant", "link")
+        self._stage_pin_btn.setToolTip("切換釘選至 PINNED FAVORITES")
+        self._stage_pin_btn.setFixedWidth(30)
+        self._stage_pin_btn.clicked.connect(self._toggle_active_pin)
         self._stack_badge = QLabel("")
         self._stack_badge.setObjectName("badgeStack")
         self._stack_badge.setVisible(False)
-        self._project_path_label = QLabel("")
-        self._project_path_label.setObjectName("monoText")
-        self._project_path_label.setVisible(False)
-        title_row.addWidget(self._project_title)
-        title_row.addWidget(self._stack_badge)
-        title_row.addWidget(self._project_path_label)
+        self._category_badge = QLabel("")
+        self._category_badge.setObjectName("statusPill")
+        self._category_badge.setVisible(False)
+        title_row.addWidget(self._project_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(self._rename_project_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(self._stage_pin_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(self._stack_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(self._category_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
 
         self._git_meta_label = QLabel("")
         self._git_meta_label.setObjectName("monoText")
+        self._git_meta_label.setWordWrap(True)
         title_col.addLayout(title_row)
         title_col.addWidget(self._git_meta_label)
-        header_layout.addLayout(title_col, 1)
+        hero_identity_row.addLayout(title_col, 1)
+        self._hero_main_layout.addWidget(hero_identity_wrap, 1)
 
-        # Quick Open buttons
+        # Responsive Game Action Deck
+        deck_wrap = QWidget()
+        deck_col = QVBoxLayout(deck_wrap)
+        deck_col.setContentsMargins(0, 0, 0, 0)
+        deck_col.setSpacing(8)
+        self._launch_row = QHBoxLayout()
+        self._launch_lead_stretch = 1
+        self._launch_row.addStretch(1)
+        self.launch_btn = QToolButton()
+        self.launch_btn.setText("▶ LAUNCH")
+        self.launch_btn.setProperty("variant", "launch")
+        self.launch_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.launch_btn.clicked.connect(self._on_primary_launch_clicked)
+        self._launch_menu = QMenu(self.launch_btn)
+        self.launch_btn.setMenu(self._launch_menu)
+        self._launch_row.addWidget(self.launch_btn)
+        deck_col.addLayout(self._launch_row)
+
+        self._tools_wrap = QWidget()
+        self._tools_flow = FlowLayout(
+            self._tools_wrap,
+            margin=0,
+            h_spacing=6,
+            v_spacing=6,
+            align_right=True,
+        )
         self._vscode_btn = QPushButton("VS Code")
         self._vscode_btn.clicked.connect(lambda: self._quick_open_active("editor"))
 
@@ -448,11 +633,7 @@ class DevManagerWindow(QMainWindow):
 
         self._folder_btn = QPushButton("Folder")
         self._folder_btn.clicked.connect(lambda: self._quick_open_active("explorer"))
-        header_layout.addWidget(self._vscode_btn)
-        header_layout.addWidget(self._term_btn)
-        header_layout.addWidget(self._folder_btn)
 
-        # Git action buttons
         self._pull_btn = QPushButton("↓ Safe Pull")
         self._pull_btn.clicked.connect(self._on_pull_clicked)
         self._push_btn = QPushButton("↑ Push")
@@ -466,32 +647,54 @@ class DevManagerWindow(QMainWindow):
         self._refresh_btn.setToolTip("重新整理目前選取的專案 (F5 / Ctrl+R)")
         self._refresh_btn.clicked.connect(self.refresh_current_project)
 
-        header_layout.addWidget(self._pull_btn)
-        header_layout.addWidget(self._push_btn)
-        header_layout.addWidget(self._publish_btn)
-        header_layout.addWidget(self._refresh_btn)
+        for btn in (
+            self._vscode_btn,
+            self._term_btn,
+            self._folder_btn,
+            self._pull_btn,
+            self._push_btn,
+            self._publish_btn,
+            self._refresh_btn,
+        ):
+            self._tools_flow.addWidget(btn)
+        deck_col.addWidget(self._tools_wrap)
 
-        right_layout.addWidget(self._project_header)
+        self._hero_main_layout.addWidget(deck_wrap)
+        self._hero_outer.addLayout(self._hero_main_layout)
+        stage_layout.addWidget(self._project_header)
 
-        # Workbench stack: 0 = Empty/Non-Git notice, 1 = Git Workbench Tabs
+        # Stage Workbench Stack: 0 = Empty message, 1 = 5-Tab Game Workbench
         self._body_stack = QStackedWidget()
-        right_layout.addWidget(self._body_stack, 1)
+        stage_layout.addWidget(self._body_stack, 1)
 
         empty_page = QWidget()
         empty_layout = QVBoxLayout(empty_page)
         empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_workbench_label = QLabel(
-            "請從左側 Portfolio 選擇專案，或至 Settings 新增工作區根目錄。"
+            "請返回專案總庫選擇專案，或至 Settings 新增工作區根目錄。"
         )
         self._empty_workbench_label.setObjectName("mutedText")
-        self._empty_workbench_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         empty_layout.addWidget(self._empty_workbench_label)
         self._body_stack.addWidget(empty_page)
 
         self.tabs = QTabWidget()
+
+        self.overview_view = ProjectOverviewView(self._tokens)
+        self.overview_view.run_script_inline_requested.connect(self._on_overview_run_inline)
+        self.overview_view.run_script_terminal_requested.connect(self._on_overview_run_terminal)
+        self.overview_view.view_all_scripts_requested.connect(
+            lambda: self.tabs.setCurrentWidget(self.scripts_env_view)
+        )
+        self.overview_view.status_message.connect(
+            lambda msg, tone: self.show_banner(msg, tone=tone)
+        )
+        self.overview_view.zoom_step_requested.connect(
+            lambda step: self.zoom_in_text() if step > 0 else self.zoom_out_text()
+        )
+
         self._changes_stack = QStackedWidget()
         self._non_git_changes_label = QLabel(
-            "此專案目前不是 Git 倉庫；可直接切換至 Files 或 Scripts & Env 分頁。"
+            "此專案目前不是 Git 倉庫；可使用 Overview / Files / Scripts & Env 分頁。"
         )
         self._non_git_changes_label.setObjectName("mutedText")
         self._non_git_changes_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -513,40 +716,122 @@ class DevManagerWindow(QMainWindow):
         self._history_stack.addWidget(self._non_git_history_label)
         self._history_stack.addWidget(self.history_view)
 
-        self.files_view = FilesView()
+        self.files_view = FilesView(
+            tokens=self._tokens,
+            zoom_percent=self._config.ui_state.text_zoom_percent,
+        )
         self.files_view.open_file_requested.connect(self._on_open_file_in_editor)
         self.files_view.reveal_path_requested.connect(self._on_reveal_in_explorer)
+        self.files_view.file_saved.connect(self._on_project_file_saved)
+        self.files_view.zoom_changed.connect(self._on_text_zoom_changed)
+        self.files_view.status_message.connect(lambda msg, tone: self.show_banner(msg, tone=tone))
+        self.overview_view.set_zoom_percent(self._config.ui_state.text_zoom_percent)
 
-        self.scripts_env_view = ScriptsEnvView()
+        self.scripts_env_view = ScriptsEnvView(tokens=self._tokens)
         self.scripts_env_view.run_in_terminal_requested.connect(self._on_run_script_in_terminal)
         self.scripts_env_view.custom_scripts_changed.connect(self._on_custom_scripts_changed)
         self.scripts_env_view.script_order_changed.connect(self._on_script_order_changed)
+        self.scripts_env_view.script_label_changed.connect(self._on_script_label_changed)
+        self.scripts_env_view.script_prefer_terminal_changed.connect(
+            self._on_script_prefer_terminal_changed
+        )
+        self.scripts_env_view.bind_launch_script_requested.connect(
+            self._on_bind_launch_script_requested
+        )
+        self.scripts_env_view.unbind_launch_script_requested.connect(
+            self._on_unbind_launch_script_requested
+        )
         self.scripts_env_view.open_file_requested.connect(self._on_open_file_in_editor)
         self.scripts_env_view.status_message.connect(
             lambda msg, tone: self.show_banner(msg, tone=tone)
         )
+        self.scripts_env_view.inline_process_state_changed.connect(
+            self._on_inline_process_state_changed
+        )
+        self.scripts_env_view.scripts_refreshed.connect(self._on_scripts_refreshed)
 
+        self.tabs.addTab(self.overview_view, "✦ Overview")
+        self.tabs.addTab(self.files_view, "Files")
         self.tabs.addTab(self._changes_stack, "Changes")
         self.tabs.addTab(self._history_stack, "History")
-        self.tabs.addTab(self.files_view, "Files")
-        self.tabs.addTab(self.scripts_env_view, "Scripts && Env")
+        self._scripts_tab_index = self.tabs.addTab(self.scripts_env_view, "Scripts && Env")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self._body_stack.addWidget(self.tabs)
 
-        splitter.addWidget(right_panel)
-        splitter.setSizes([312, 1068])
-
+        self._screen_stack.addWidget(self._stage_page)
         self._update_header_actions()
 
+        # Floating overlay toast popup (never shifts layout)
+        self._toast = ToastPopup(self)
+        self._banner = self._toast
+
     def _bind_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self.portfolio_panel.focus_search)
-        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self.portfolio_panel.focus_search)
+        QShortcut(QKeySequence("Ctrl+K"), self).activated.connect(self._jump_to_library_search)
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._jump_to_library_search)
+        QShortcut(QKeySequence("Alt+Left"), self).activated.connect(self.show_library_home)
+        QShortcut(QKeySequence("Escape"), self).activated.connect(self._on_escape_shortcut)
+        QShortcut(QKeySequence("Ctrl+A"), self).activated.connect(self._on_select_all_shortcut)
+        QShortcut(QKeySequence("Return"), self).activated.connect(self._on_activate_shortcut)
+        QShortcut(QKeySequence("Enter"), self).activated.connect(self._on_activate_shortcut)
         QShortcut(QKeySequence("F5"), self).activated.connect(self.refresh_current_project)
         QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self.refresh_current_project)
         QShortcut(QKeySequence("Ctrl+Shift+R"), self).activated.connect(self.sync_portfolio)
         QShortcut(QKeySequence("Ctrl+,"), self).activated.connect(self.open_settings)
+        QShortcut(QKeySequence(QKeySequence.StandardKey.Save), self).activated.connect(
+            self._on_save_shortcut
+        )
 
-    # ==================== Public Inspection & Action Seams ====================
+        # Deduplicate zoom shortcuts so Windows StandardKey.ZoomIn == "Ctrl++" never warns
+        seen_zoom_keys: set[str] = set()
+        for seq, slot in (
+            (QKeySequence(QKeySequence.StandardKey.ZoomIn), self.zoom_in_text),
+            (QKeySequence("Ctrl++"), self.zoom_in_text),
+            (QKeySequence("Ctrl+="), self.zoom_in_text),
+            (QKeySequence(QKeySequence.StandardKey.ZoomOut), self.zoom_out_text),
+            (QKeySequence("Ctrl+-"), self.zoom_out_text),
+            (QKeySequence("Ctrl+_"), self.zoom_out_text),
+            (QKeySequence("Ctrl+0"), self.reset_text_zoom),
+        ):
+            key_text = seq.toString()
+            if key_text and key_text not in seen_zoom_keys:
+                seen_zoom_keys.add(key_text)
+                QShortcut(seq, self).activated.connect(slot)
+
+    def set_text_zoom_percent(self, percent: int) -> int:
+        """Apply and persist text zoom across Files Markdown/Text editors and Overview README."""
+        clamped = clamp_text_zoom(percent)
+        self.files_view.set_zoom_percent(clamped, emit_signal=False)
+        self.overview_view.set_zoom_percent(clamped)
+        if clamped != self._config.ui_state.text_zoom_percent:
+            self._config = replace(
+                self._config,
+                ui_state=replace(self._config.ui_state, text_zoom_percent=clamped),
+            )
+            self._persist_config()
+        return clamped
+
+    def zoom_in_text(self) -> int:
+        return self.set_text_zoom_percent(self._config.ui_state.text_zoom_percent + TEXT_ZOOM_STEP)
+
+    def zoom_out_text(self) -> int:
+        return self.set_text_zoom_percent(self._config.ui_state.text_zoom_percent - TEXT_ZOOM_STEP)
+
+    def reset_text_zoom(self) -> int:
+        return self.set_text_zoom_percent(DEFAULT_TEXT_ZOOM)
+
+    def _on_text_zoom_changed(self, percent: int) -> None:
+        self.set_text_zoom_percent(percent)
+
+    def _on_save_shortcut(self) -> None:
+        if not self.is_library_visible and self.tabs.currentWidget() is self.files_view:
+            self.files_view.save_current_file()
+
+    def _on_project_file_saved(self, _saved_path: Path) -> None:
+        self._last_snapshot = None
+        self.refresh_active_project(silent=True)
+        self._refresh_hero_icon_and_overview()
+
+    # ==================== Navigation & Public Seams ====================
 
     @property
     def active_tokens(self) -> ThemeTokens:
@@ -563,23 +848,139 @@ class DevManagerWindow(QMainWindow):
         """Return changed files for the currently selected project."""
         return tuple(self._active_changes)
 
+    @property
+    def is_library_visible(self) -> bool:
+        """Return True when the full-screen Game Library Card Wall is active."""
+        return self._screen_stack.currentIndex() == 0
+
+    @property
+    def is_tray_mode_active(self) -> bool:
+        """Return True when opt-in system tray residency mode is active."""
+        return self._tray.is_active
+
+    @property
+    def alive_statuses(self) -> dict[str, AliveStatus]:
+        """Return last-checked Dual-Track Alive status map keyed by project key."""
+        return dict(self._alive_statuses)
+
+    def request_quit(self) -> None:
+        """Explicitly exit the application even when system tray residency is enabled."""
+        self._quit_requested = True
+        self.close()
+
+    def _sync_tray_state(self) -> None:
+        wants_tray = bool(self._config.appearance.close_to_tray or self._start_in_tray)
+        active = self._tray.set_enabled(wants_tray)
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.setQuitOnLastWindowClosed(not active)
+        if active:
+            self._refresh_tray_menu()
+
+    def _refresh_tray_menu(self) -> None:
+        if not self._tray.is_active:
+            return
+        pinned: list[ProjectEntry] = []
+        seen: set[str] = set()
+        for proj in self._projects:
+            if proj.pinned and proj.key not in seen:
+                seen.add(proj.key)
+                pinned.append(proj)
+        for folder in self._config.folders:
+            if not folder.pinned:
+                continue
+            for member_key in folder.project_keys:
+                if member_key not in seen and member_key in self._projects_by_key:
+                    seen.add(member_key)
+                    pinned.append(self._projects_by_key[member_key])
+        self._tray.rebuild_menu(
+            routines=self._config.routines,
+            pinned_projects=pinned,
+            alive_map=self._alive_statuses,
+        )
+
+    def _toggle_window_visibility(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self._focus_window()
+
+    def _library_crumb_text(self) -> str:
+        open_fid = self.library_view.open_folder_id
+        if open_fid:
+            folder = next((f for f in self._config.folders if f.id == open_fid), None)
+            if folder is not None:
+                return f"📁 {folder.name}"
+        return "✦ LIBRARY"
+
+    def _on_folder_view_changed(self, _folder_id: object) -> None:
+        if self.is_library_visible:
+            self._crumb_label.setText(self._library_crumb_text())
+
+    def _on_escape_shortcut(self) -> None:
+        if not self.is_library_visible:
+            return
+        if self.library_view.has_selection:
+            self.library_view.clear_selection()
+            return
+        if self.library_view.open_folder_id is not None:
+            self.library_view.close_folder()
+
+    def _on_select_all_shortcut(self) -> None:
+        if self.is_library_visible and not self.library_view.search_input.hasFocus():
+            self.library_view.select_all_visible()
+
+    def _on_activate_shortcut(self) -> None:
+        if self.is_library_visible and not self.library_view.search_input.hasFocus():
+            self.library_view.activate_selected()
+
+    def show_library_home(self) -> None:
+        """Switch back to Library Card Wall, or close an open folder when already on Library."""
+        if self.is_library_visible and self.library_view.open_folder_id is not None:
+            self.library_view.close_folder()
+            return
+        self._screen_stack.setCurrentIndex(0)
+        self._crumb_label.setText(self._library_crumb_text())
+
+    def _show_project_stage(self) -> None:
+        self._screen_stack.setCurrentIndex(1)
+        if self._active_project is not None:
+            self._crumb_label.setText(self._active_project.name)
+        self._update_responsive_hero()
+        self.overview_view.sync_responsive_layout(self.width())
+
+    def _jump_to_library_search(self) -> None:
+        self.show_library_home()
+        self.library_view.focus_search()
+
     def select_project_by_path(self, project_path: Path) -> bool:
-        """Select a project by path through the public window interface."""
+        """Select a project by path and open its dedicated Project Hero Stage."""
         key = normalize_project_key(project_path)
         entry = self._projects_by_key.get(key)
         if entry is None:
             return False
-        self.portfolio_panel.select_project_key(key)
-        self._select_project(entry)
+        self.library_view.select_project_key(key, ensure_visible=False)
+        self._select_project(entry, enter_stage=True)
         return True
 
     def trigger_quick_open(self, kind: str) -> None:
-        """Launch `editor`, `terminal`, or `explorer` for the active project."""
+        """Launch `editor`, `terminal`, `wt`, `cmd`, `pwsh`, or `explorer` for active project."""
         self._quick_open_active(kind)
 
     def ignore_pattern(self, pattern: str) -> None:
         """Append a relative pattern to the active project's `.gitignore`."""
         self._on_ignore_requested(pattern)
+
+    def set_custom_project_icon(self, project_path: Path, icon_path: str | None) -> None:
+        """Set or reset a project's local custom icon override (persisted in workspace.json)."""
+        key = normalize_project_key(project_path)
+        self._config = set_project_custom_icon(self._config, key, icon_path)
+        self._persist_config()
+        self.library_view.invalidate_icon_cache(key)
+        self.library_view.set_custom_icons(self._custom_icons_map())
+        self.library_view.apply_theme(self._tokens)
+        if self._active_project is not None and self._active_project.key == key:
+            self._refresh_hero_icon_and_overview()
 
     # ==================== Theme Management ====================
 
@@ -591,23 +992,32 @@ class DevManagerWindow(QMainWindow):
             app.setStyleSheet(qss)
         else:
             self.setStyleSheet(qss)
-        self.portfolio_panel.apply_theme(tokens)
+        self.library_view.apply_theme(tokens)
+        self.overview_view.apply_theme(tokens)
+        self.files_view.apply_theme(tokens)
         self.changes_view.apply_theme(tokens)
         self.history_view.apply_theme(tokens)
+        self.scripts_env_view.apply_theme(tokens)
         self._theme_toggle_btn.setText(tokens.name)
+        if self._active_project is not None:
+            self._refresh_hero_icon_and_overview()
 
-    def toggle_builtin_theme(self) -> None:
-        next_tokens = WORKBENCH_LIGHT if self._tokens.mode == "dark" else WORKBENCH_DARK
+    def _select_builtin_theme(self, theme_id: str) -> None:
+        tokens = BUILTIN_THEMES.get(theme_id, TWILIGHT_FORGE)
         self._config = replace(
             self._config,
             appearance=replace(
                 self._config.appearance,
-                active_theme_id=next_tokens.id,
+                active_theme_id=tokens.id,
                 external_theme_pack_path=None,
             ),
         )
         self._persist_config()
-        self.apply_theme(next_tokens)
+        self.apply_theme(tokens)
+
+    def toggle_builtin_theme(self) -> None:
+        next_tokens = LAVENDER_ATELIER if self._tokens.mode == "dark" else TWILIGHT_FORGE
+        self._select_builtin_theme(next_tokens.id)
 
     # ==================== Banner / Calm Contextual Status ====================
 
@@ -633,49 +1043,62 @@ class DevManagerWindow(QMainWindow):
         detail: str | None = None,
         retry: Callable[[], None] | None = None,
     ) -> None:
-        self._banner_label.setText(message)
-        self._banner.setProperty("tone", tone)
-        self._banner.style().unpolish(self._banner)
-        self._banner.style().polish(self._banner)
-
-        clean_detail = detail.strip() if detail else ""
-        self._detail_viewer.setPlainText(clean_detail)
-        self._detail_viewer.setVisible(False)
-        self._detail_toggle_btn.setText("詳情 ▾")
-        self._detail_toggle_btn.setVisible(bool(clean_detail))
-
-        self._retry_action = retry
-        self._retry_btn.setVisible(retry is not None)
-        self._banner.setVisible(True)
-
-    def _toggle_banner_detail(self) -> None:
-        visible = not self._detail_viewer.isVisible()
-        self._detail_viewer.setVisible(visible)
-        self._detail_toggle_btn.setText("收合 ▴" if visible else "詳情 ▾")
-
-    def _on_banner_retry(self) -> None:
-        action = self._retry_action
-        self._dismiss_banner()
-        if action is not None:
-            action()
+        self._toast.show_toast(message, tone=tone, detail=detail, retry=retry)
 
     def _dismiss_banner(self) -> None:
-        self._retry_action = None
-        self._detail_viewer.setVisible(False)
-        self._banner.setVisible(False)
+        self._toast.dismiss()
 
     # ==================== Portfolio Scanning & User-Controlled Sync ====================
 
+    def _on_scripts_refreshed(self) -> None:
+        if self._suppress_scripts_refresh_sync or self._active_project is None:
+            return
+        self._update_launch_button()
+        self._refresh_hero_icon_and_overview()
+
+    def _reload_active_project_metadata(self, entry: ProjectEntry) -> ProjectEntry:
+        """Re-detect stack tags, icon cache, files tree, and scripts for `entry`."""
+        new_tags = detect_stack_tags(entry.path)
+        if new_tags != entry.stack_tags:
+            entry = replace(entry, stack_tags=new_tags)
+            self._active_project = entry
+            self._projects_by_key[entry.key] = entry
+            self._projects = [entry if p.key == entry.key else p for p in self._projects]
+        self.library_view.invalidate_icon_cache(entry.key)
+        self.files_view.reload_tree()
+        self._suppress_scripts_refresh_sync = True
+        try:
+            self.scripts_env_view.set_project(
+                entry.path,
+                custom_scripts=get_project_custom_scripts(self._config, entry.key),
+                script_order=get_project_script_order(self._config, entry.key),
+                script_labels=get_project_script_labels(self._config, entry.key),
+                script_prefer_terminal=get_project_script_prefer_terminal(self._config, entry.key),
+                project_display_name=entry.name,
+                config_path=self._config_path or get_workspace_config_path(),
+            )
+        finally:
+            self._suppress_scripts_refresh_sync = False
+        return entry
+
     def refresh_current_project(self) -> None:
-        """Refresh only the active project without re-fetching all other portfolio items."""
+        """Refresh active project metadata & Git state (or sync library when on Library view)."""
+        if self.is_library_visible:
+            self.sync_portfolio()
+            return
         if self._active_project is None:
             return
         self._begin_manual_refresh()
+        entry = self._reload_active_project_metadata(self._active_project)
+        if entry.stack_tags:
+            self._stack_badge.setText(" · ".join(entry.stack_tags))
+            self._stack_badge.setVisible(True)
+        else:
+            self._stack_badge.setVisible(False)
+        self._update_launch_button()
+        self._refresh_hero_icon_and_overview()
+        self._last_snapshot = None
         self.refresh_active_project()
-        if self.tabs.currentIndex() == 2:
-            self.files_view.reload_tree()
-        elif self.tabs.currentIndex() == 3:
-            self.scripts_env_view.refresh_project()
 
     def sync_portfolio(self) -> None:
         """User-initiated full library sync: rescan folders and refresh all project badges."""
@@ -732,19 +1155,28 @@ class DevManagerWindow(QMainWindow):
         if target_key is None and self._projects:
             target_key = self._projects[0].key
 
-        self.portfolio_panel.set_portfolio(
+        self.library_view.invalidate_icon_cache()
+        self.library_view.set_custom_icons(self._custom_icons_map())
+        self.library_view.set_routines(self._config.routines)
+        self.library_view.set_folders(
+            self._config.folders,
+            pinned_order=self._config.ui_state.pinned_order,
+        )
+        self.library_view.set_portfolio(
             self._projects,
             categories,
             root_count=len(self._config.roots),
             selected_key=target_key,
             preserve_scroll=preserve_scroll,
         )
+        self._refresh_tray_menu()
 
         if target_key is not None:
-            self._select_project(self._projects_by_key[target_key])
+            self._select_project(self._projects_by_key[target_key], enter_stage=False)
         else:
             self._active_project = None
             self._active_summary = None
+            self._active_commits = []
             self._body_stack.setCurrentIndex(0)
             self._update_header_actions()
             self._end_manual_refresh()
@@ -757,18 +1189,18 @@ class DevManagerWindow(QMainWindow):
         self._sync_done_count = 0
         self._sync_total_count = total
         if total == 0:
-            self.portfolio_panel.set_sync_progress(0, 0)
+            self.library_view.set_sync_progress(0, 0)
             return
-        self.portfolio_panel.set_sync_progress(0, total)
+        self.library_view.set_sync_progress(0, total)
         for entry in self._projects:
-            self.portfolio_panel.set_project_syncing(entry.key, True)
+            self.library_view.set_project_syncing(entry.key, True)
             self._load_portfolio_badge(entry, gen, track_batch=True)
 
     def _on_sync_single_project(self, project_key: str) -> None:
         entry = self._projects_by_key.get(project_key)
         if entry is None:
             return
-        self.portfolio_panel.set_project_syncing(entry.key, True)
+        self.library_view.set_project_syncing(entry.key, True)
         self._load_portfolio_badge(entry, self._portfolio_gen, track_batch=False)
 
     def _load_portfolio_badge(
@@ -785,17 +1217,15 @@ class DevManagerWindow(QMainWindow):
             if gen != self._portfolio_gen:
                 return
             if summary is not None:
-                self.portfolio_panel.update_project_summary(entry.key, summary)
+                self.library_view.update_project_summary(entry.key, summary)
             else:
-                self.portfolio_panel.set_project_syncing(entry.key, False)
+                self.library_view.set_project_syncing(entry.key, False)
             if track_batch:
                 self._sync_done_count += 1
-                self.portfolio_panel.set_sync_progress(
-                    self._sync_done_count, self._sync_total_count
-                )
+                self.library_view.set_sync_progress(self._sync_done_count, self._sync_total_count)
                 if self._sync_done_count >= self._sync_total_count:
                     self._last_synced_at = datetime.now().astimezone().isoformat(timespec="seconds")
-                    self.portfolio_panel.set_last_synced_at(self._last_synced_at)
+                    self.library_view.set_last_synced_at(self._last_synced_at)
                     self._persist_status_cache()
             elif summary is not None:
                 self._persist_status_cache()
@@ -806,50 +1236,348 @@ class DevManagerWindow(QMainWindow):
             on_error=lambda _exc: _on_done(None),
         )
 
-    # ==================== Project Selection & Snapshot ====================
+    # ==================== Project Selection, Hero & Snapshot ====================
 
     def _on_portfolio_project_selected(self, project_key: str) -> None:
         entry = self._projects_by_key.get(project_key)
         if entry is not None:
-            self._select_project(entry)
+            self._select_project(entry, enter_stage=True)
 
-    def _select_project(self, entry: ProjectEntry) -> None:
+    def _select_project(self, entry: ProjectEntry, *, enter_stage: bool = False) -> None:
         previous_key = self._active_project.key if self._active_project else None
         self._active_project = entry
         if previous_key != entry.key:
             self._last_snapshot = None
             self._active_summary = None
             self._active_changes = []
+            self._active_commits = []
             self._pending_history_hash = None
             self.changes_view.clear_composer(reset_type=True)
             self.changes_view.set_loading(entry.name)
             self.history_view.set_loading()
             self._changes_stack.setCurrentIndex(1)
             self._history_stack.setCurrentIndex(1)
-            self.tabs.setTabText(0, "Changes (…)")
+            changes_idx = self.tabs.indexOf(self._changes_stack)
+            if changes_idx >= 0:
+                self.tabs.setTabText(changes_idx, "Changes (…)")
             self._git_meta_label.setText("正在讀取專案 Git 狀態…")
             self.files_view.set_project(entry.path)
-            self.scripts_env_view.set_project(
-                entry.path,
-                custom_scripts=get_project_custom_scripts(self._config, entry.key),
-                script_order=get_project_script_order(self._config, entry.key),
-                config_path=self._config_path or get_workspace_config_path(),
-            )
+            self._suppress_scripts_refresh_sync = True
+            try:
+                self.scripts_env_view.set_project(
+                    entry.path,
+                    custom_scripts=get_project_custom_scripts(self._config, entry.key),
+                    script_order=get_project_script_order(self._config, entry.key),
+                    script_labels=get_project_script_labels(self._config, entry.key),
+                    project_display_name=entry.name,
+                    config_path=self._config_path or get_workspace_config_path(),
+                )
+            finally:
+                self._suppress_scripts_refresh_sync = False
+            self.tabs.setCurrentWidget(self.overview_view)
+        else:
+            entry = self._reload_active_project_metadata(entry)
+
+        self._sync_running_alerts()
+
         self._config = replace(
             self._config,
             ui_state=replace(self._config.ui_state, last_selected_project=str(entry.path)),
         )
         self._project_title.setText(entry.name)
-        self._project_path_label.setText(str(entry.path))
-        self._project_path_label.setToolTip(str(entry.path))
-        self._project_path_label.setVisible(True)
+        self._project_title.setToolTip(
+            f"資料夾原名：{entry.path.name}" if entry.name != entry.path.name else ""
+        )
+        self._stage_pin_btn.setText("★" if entry.pinned else "☆")
+        self._stage_pin_btn.setStyleSheet(
+            f"color: {self._tokens.accent_primary if entry.pinned else self._tokens.text_muted};"
+            " font-size: 18px; padding: 0px;"
+        )
         if entry.stack_tags:
             self._stack_badge.setText(" · ".join(entry.stack_tags))
             self._stack_badge.setVisible(True)
         else:
             self._stack_badge.setVisible(False)
+        self._category_badge.setText(f"Category: {entry.category}")
+        self._category_badge.setVisible(True)
+
+        self._update_launch_button()
+        self._refresh_hero_icon_and_overview()
         self._update_header_actions()
+        if enter_stage:
+            self._show_project_stage()
         self.refresh_active_project()
+
+    def _refresh_hero_icon_and_overview(self) -> None:
+        entry = self._active_project
+        if entry is None:
+            return
+        custom_icon = get_project_custom_icon(self._config, entry.key)
+        icon_res = resolve_project_icon(entry.path, entry.stack_tags, custom_icon=custom_icon)
+        self._hero_icon_label.setPixmap(
+            render_project_icon_pixmap(
+                icon_res,
+                76,
+                pinned=entry.pinned,
+                tokens=self._tokens,
+            )
+        )
+        self._hero_icon_source_caption.setText(f"Icon: {icon_res.source_label}")
+        self._reset_icon_action.setEnabled(bool(custom_icon))
+        self.overview_view.set_project_overview(
+            entry,
+            summary=self._active_summary,
+            commits=self._active_commits,
+            scripts=self.scripts_env_view.scripts,
+            icon_resolution=icon_res,
+        )
+
+    def _resolve_primary_launch(self) -> tuple[str, ProjectScript | None, bool]:
+        entry = self._active_project
+        if entry is None:
+            return "none", None, False
+        saved_id, saved_in_term = get_project_launch_pref(self._config, entry.key)
+        if saved_id == _LAUNCH_TARGET_DOCK:
+            return "dock", None, False
+        if saved_id == _LAUNCH_TARGET_EDITOR:
+            return "editor", None, False
+        scripts = self.scripts_env_view.scripts
+        if scripts:
+            if saved_id:
+                matched = next((sc for sc in scripts if sc.script_id == saved_id), None)
+                if matched is not None:
+                    return "script", matched, saved_in_term
+            # Unbound default: follow the #1 script in PROJECT SCRIPTS
+            return "script", scripts[0], False
+        return "editor", None, False
+
+    def bind_launch_script(
+        self,
+        project_path: Path,
+        script_id: str | None,
+        *,
+        in_terminal: bool = False,
+    ) -> None:
+        """Permanently bind the Hero LAUNCH button for `project_path` to a single target."""
+        key = normalize_project_key(project_path)
+        self._config = set_project_launch_pref(
+            self._config,
+            key,
+            script_id=script_id,
+            in_terminal=in_terminal,
+        )
+        self._persist_config()
+        if self._active_project is not None and self._active_project.key == key:
+            self._update_launch_button()
+
+    def _bind_active_launch(self, script_id: str | None, *, in_terminal: bool = False) -> None:
+        if self._active_project is None:
+            return
+        self.bind_launch_script(
+            self._active_project.path,
+            script_id,
+            in_terminal=in_terminal,
+        )
+        label = (
+            "背景常駐啟動 (Dock)"
+            if script_id == _LAUNCH_TARGET_DOCK
+            else "VS Code"
+            if script_id == _LAUNCH_TARGET_EDITOR
+            else next(
+                (s.display_name for s in self.scripts_env_view.scripts if s.script_id == script_id),
+                script_id or "",
+            )
+        )
+        mode_hint = "外部終端機" if in_terminal else "內建主控台"
+        suffix = (
+            f"（{mode_hint}）"
+            if script_id not in (_LAUNCH_TARGET_DOCK, _LAUNCH_TARGET_EDITOR)
+            else ""
+        )
+        self.show_banner(f"已固定綁定 LAUNCH 為：{label}{suffix}。", tone="success")
+
+    def _on_bind_launch_script_requested(
+        self,
+        project_dir: Path,
+        script_id: str,
+        in_terminal: bool,
+    ) -> None:
+        self.bind_launch_script(project_dir, script_id, in_terminal=in_terminal)
+        label = next(
+            (s.display_name for s in self.scripts_env_view.scripts if s.script_id == script_id),
+            script_id,
+        )
+        mode_hint = "外部終端機" if in_terminal else "內建主控台"
+        self.show_banner(f"已固定綁定 LAUNCH 為：{label}（{mode_hint}）。", tone="success")
+
+    def _on_unbind_launch_script_requested(self, project_dir: Path) -> None:
+        self.bind_launch_script(project_dir, None, in_terminal=False)
+        self.show_banner("已取消固定綁定，改回預設跟隨清單第 1 個腳本。", tone="info")
+
+    def _update_launch_button(self) -> None:
+        self._launch_menu.clear()
+        entry = self._active_project
+        if entry is None:
+            self.launch_btn.setText("▶ LAUNCH")
+            self.launch_btn.setToolTip("")
+            self.launch_btn.setEnabled(False)
+            self.scripts_env_view.set_bound_launch_script(None)
+            return
+        self.launch_btn.setEnabled(True)
+        scripts = self.scripts_env_view.scripts
+        saved_id, _saved_in_term = get_project_launch_pref(self._config, entry.key)
+        kind, target_script, target_in_term = self._resolve_primary_launch()
+        bound_script_id = target_script.script_id if kind == "script" and target_script else None
+        is_explicit = bool(
+            saved_id and kind == "script" and target_script and target_script.script_id == saved_id
+        )
+        self.scripts_env_view.set_bound_launch_script(
+            bound_script_id,
+            in_terminal=target_in_term,
+            explicit=is_explicit,
+        )
+
+        if kind == "dock":
+            self.launch_btn.setText("🚀 LAUNCH  Dock")
+            self.launch_btn.setToolTip(
+                "已固定綁定背景常駐啟動（Dock Launch）；可於右側選單「變更預設 LAUNCH 綁定」更換"
+            )
+        elif kind == "editor":
+            self.launch_btn.setText("▶ LAUNCH  VS Code")
+            self.launch_btn.setToolTip(
+                "已固定綁定以 VS Code 開啟此專案；可於右側選單「變更預設 LAUNCH 綁定」更換"
+            )
+        elif kind == "script" and target_script is not None:
+            if not is_explicit:
+                self.launch_btn.setText(f"▶ LAUNCH  {target_script.display_name}")
+                self.launch_btn.setToolTip(
+                    "目前未固定綁定，預設執行清單第 1 個腳本；"
+                    "可將開啟程式拖曳到最上方，或於選單固定綁定"
+                )
+            elif target_in_term:
+                self.launch_btn.setText(f"↗ LAUNCH  {target_script.display_name}")
+                self.launch_btn.setToolTip(
+                    "已固定綁定「外部終端機」啟動此腳本；"
+                    "可於右側選單「變更預設 LAUNCH 綁定」或在 Scripts & Env 右鍵更換"
+                )
+            else:
+                self.launch_btn.setText(f"▶ LAUNCH  {target_script.display_name}")
+                self.launch_btn.setToolTip(
+                    "已固定綁定「內建主控台」啟動此腳本；"
+                    "可於右側選單「變更預設 LAUNCH 綁定」或在 Scripts & Env 右鍵更換"
+                )
+
+        # Dedicated submenu to permanently change the bound LAUNCH target
+        bind_menu = self._launch_menu.addMenu("🎯 變更預設 LAUNCH 綁定")
+        follow_first_act = bind_menu.addAction(
+            "↺ 跟隨清單第 1 個腳本（預設）",
+            lambda: self._bind_active_launch(None, in_terminal=False),
+        )
+        follow_first_act.setCheckable(True)
+        follow_first_act.setChecked(not saved_id)
+        bind_menu.addSeparator()
+        if scripts:
+            for sc in scripts:
+                is_active_inline = (
+                    is_explicit and kind == "script" and target_script == sc and not target_in_term
+                )
+                act = bind_menu.addAction(
+                    f"▶ {sc.display_name}  ({sc.source})",
+                    lambda _checked=False, sid=sc.script_id: self._bind_active_launch(
+                        sid, in_terminal=False
+                    ),
+                )
+                act.setCheckable(True)
+                act.setChecked(is_active_inline)
+            bind_term_menu = bind_menu.addMenu("↗ 外部終端機啟動")
+            for sc in scripts:
+                is_active_term = kind == "script" and target_script == sc and target_in_term
+                act = bind_term_menu.addAction(
+                    f"↗ {sc.display_name}  ({sc.source})",
+                    lambda _checked=False, sid=sc.script_id: self._bind_active_launch(
+                        sid, in_terminal=True
+                    ),
+                )
+                act.setCheckable(True)
+                act.setChecked(is_active_term)
+            bind_menu.addSeparator()
+        bind_dock_act = bind_menu.addAction(
+            "🚀 背景常駐啟動 (Dock Launch)",
+            lambda: self._bind_active_launch(_LAUNCH_TARGET_DOCK, in_terminal=False),
+        )
+        bind_dock_act.setCheckable(True)
+        bind_dock_act.setChecked(kind == "dock")
+        bind_editor_act = bind_menu.addAction(
+            "Open in VS Code",
+            lambda: self._bind_active_launch(_LAUNCH_TARGET_EDITOR, in_terminal=False),
+        )
+        bind_editor_act.setCheckable(True)
+        bind_editor_act.setChecked(kind == "editor")
+        self._launch_menu.addSeparator()
+
+        # Quick one-off runs (never overwrite the bound LAUNCH script)
+        if scripts:
+            for sc in scripts:
+                is_active_inline = kind == "script" and target_script == sc and not target_in_term
+                prefix = "✓ " if is_active_inline else ""
+                self._launch_menu.addAction(
+                    f"{prefix}▶ {sc.display_name}  ({sc.source})",
+                    lambda _checked=False, s=sc: self._run_launch_script(list(s.command), False),
+                )
+            term_menu = self._launch_menu.addMenu("↗ 在外部終端機執行 (Terminal)")
+            for sc in scripts:
+                is_active_term = kind == "script" and target_script == sc and target_in_term
+                prefix = "✓ " if is_active_term else ""
+                term_menu.addAction(
+                    f"{prefix}↗ {sc.display_name}  ({sc.source})",
+                    lambda _checked=False, s=sc: self._run_launch_script(list(s.command), True),
+                )
+            self._launch_menu.addSeparator()
+
+        dock_prefix = "✓ " if kind == "dock" else ""
+        self._launch_menu.addAction(
+            f"{dock_prefix}🚀 背景常駐啟動 (Dock Launch)",
+            lambda: self.dock_launch_project(entry.key),
+        )
+        self._launch_menu.addAction("🔍 檢查執行狀態 (Alive)", self.refresh_alive_statuses)
+        alive_st = self._alive_statuses.get(entry.key)
+        if alive_st and alive_st.alive and alive_st.matched_by == "tracked_pid":
+            self._launch_menu.addAction(
+                f"⏹ 停止已追蹤程序 (PID {alive_st.pid})",
+                lambda: self.dock_stop_project(entry.key),
+            )
+        self._launch_menu.addSeparator()
+        editor_prefix = "✓ " if kind == "editor" else ""
+        self._launch_menu.addAction(
+            f"{editor_prefix}Open in VS Code",
+            lambda: self._quick_open_active("editor"),
+        )
+        self._launch_menu.addAction("Open Terminal", lambda: self._quick_open_active("terminal"))
+
+    def _on_primary_launch_clicked(self) -> None:
+        if self._active_project is None:
+            return
+        kind, target_script, target_in_term = self._resolve_primary_launch()
+        if kind == "dock":
+            self.dock_launch_project(self._active_project.key)
+        elif kind == "editor":
+            self._quick_open_active("editor")
+        elif kind == "script" and target_script is not None:
+            self._run_launch_script(list(target_script.command), target_in_term)
+
+    def _run_launch_script(self, command: list[str], prefer_terminal: bool) -> None:
+        if prefer_terminal:
+            self._on_overview_run_terminal(command)
+        else:
+            self._on_overview_run_inline(command)
+
+    def _on_overview_run_inline(self, command: list[str]) -> None:
+        self.tabs.setCurrentWidget(self.scripts_env_view)
+        self.scripts_env_view.run_command_inline(command)
+
+    def _on_overview_run_terminal(self, command: list[str]) -> None:
+        if self._active_project is not None:
+            self._on_run_script_in_terminal(self._active_project.path, command)
 
     def refresh_active_project(self, *, silent: bool = False) -> None:
         entry = self._active_project
@@ -908,8 +1636,6 @@ class DevManagerWindow(QMainWindow):
             and self._last_snapshot.project_key == snapshot.project_key
         )
         if self._last_snapshot == snapshot:
-            # Even when file list & counts are unchanged, silently refresh current file's diff
-            # in case a modified tracked file received new edits in VS Code.
             changed = self.changes_view.current_changed_file()
             if changed is not None:
                 self._on_changed_file_selected(changed, show_loading=False)
@@ -918,18 +1644,22 @@ class DevManagerWindow(QMainWindow):
         self._last_snapshot = snapshot
         self._active_summary = snapshot.summary
         self._active_changes = list(snapshot.changes)
-        self.portfolio_panel.update_project_summary(snapshot.project_key, snapshot.summary)
+        self._active_commits = list(snapshot.commits)
+        self.library_view.update_project_summary(snapshot.project_key, snapshot.summary)
 
+        changes_idx = self.tabs.indexOf(self._changes_stack)
         if not snapshot.summary.is_repo:
             self._git_meta_label.setText(
-                "非 Git 倉庫（可使用 Files / Scripts & Env 與上方快速開啟工具）"
+                "○ 非 Git 倉庫（可使用 Overview / Files / Scripts & Env 與上方快速開啟工具）"
             )
-            self.tabs.setTabText(0, "Changes")
+            if changes_idx >= 0:
+                self.tabs.setTabText(changes_idx, "Changes")
             self._changes_stack.setCurrentIndex(0)
             self._history_stack.setCurrentIndex(0)
             self._body_stack.setCurrentIndex(1)
-            if self.tabs.currentIndex() in (0, 1):
-                self.tabs.setCurrentIndex(2)
+            if self.tabs.currentWidget() in (self._changes_stack, self._history_stack):
+                self.tabs.setCurrentWidget(self.overview_view)
+            self._refresh_hero_icon_and_overview()
             self._update_header_actions()
             return
 
@@ -938,17 +1668,20 @@ class DevManagerWindow(QMainWindow):
 
         s = snapshot.summary
         branch_text = s.branch or ("(no commits)" if not s.has_commits else "detached HEAD")
-        fallback_remote = "origin (未設定 upstream)" if s.has_remote else "無遠端 origin"
-        remote_text = s.upstream or fallback_remote
+        fallback_remote = "origin (未設定 upstream)" if s.has_remote else "◌ Local only"
+        remote_text = f"☁ {s.upstream}" if s.upstream else fallback_remote
         sync_text = f"↑{s.ahead} ↓{s.behind}" if s.upstream else ""
+        state_text = (
+            f"● {len(snapshot.changes)} changed" if snapshot.changes else "● Working tree clean"
+        )
         parts = [f"⎇ {branch_text}", remote_text]
         if sync_text:
             parts.append(sync_text)
-        if self._active_project:
-            parts.append(f"Category: {self._active_project.category}")
+        parts.append(state_text)
         self._git_meta_label.setText("  ·  ".join(parts))
 
-        self.tabs.setTabText(0, f"Changes ({len(snapshot.changes)})")
+        if changes_idx >= 0:
+            self.tabs.setTabText(changes_idx, f"Changes ({len(snapshot.changes)})")
         self._body_stack.setCurrentIndex(1)
         self._silent_diff_reload = silent or same_project
         try:
@@ -960,6 +1693,7 @@ class DevManagerWindow(QMainWindow):
         finally:
             self._silent_diff_reload = False
         self.history_view.set_commits(snapshot.commits)
+        self._refresh_hero_icon_and_overview()
         self._update_header_actions()
 
     def _update_header_actions(self) -> None:
@@ -993,6 +1727,8 @@ class DevManagerWindow(QMainWindow):
             "Publishing…" if self._busy and self._busy_action == "publish" else "☁ Publish"
         )
         self._publish_btn.setEnabled(bool(is_repo and not has_remote and not self._busy))
+        self._tools_flow.invalidate()
+        self._tools_wrap.updateGeometry()
 
     def _set_busy(self, busy: bool, *, action: str | None = None) -> None:
         self._busy = busy
@@ -1067,7 +1803,7 @@ class DevManagerWindow(QMainWindow):
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
     def _on_tab_changed(self, index: int) -> None:
-        if index == 1 and self._pending_history_hash is not None:
+        if self.tabs.widget(index) is self._history_stack and self._pending_history_hash:
             commit_hash = self._pending_history_hash
             self._pending_history_hash = None
             self._load_commit_detail(commit_hash)
@@ -1075,8 +1811,7 @@ class DevManagerWindow(QMainWindow):
     def _on_commit_selected(self, commit_hash: str) -> None:
         if self._active_project is None:
             return
-        # Defer `git show` until History tab is visible (avoids double flash on Changes)
-        if self.tabs.currentIndex() != 1:
+        if self.tabs.currentWidget() is not self._history_stack:
             self._pending_history_hash = commit_hash
             return
         self._pending_history_hash = None
@@ -1328,7 +2063,7 @@ class DevManagerWindow(QMainWindow):
 
         self._runner.submit(_worker, on_success=_on_ok, on_error=_on_err)
 
-    # ==================== Quick Open & Portfolio Overrides ====================
+    # ==================== Quick Open, Custom Icons & Overrides ====================
 
     def _quick_open_active(self, kind: str) -> None:
         if self._active_project is not None:
@@ -1356,8 +2091,93 @@ class DevManagerWindow(QMainWindow):
         elif res.error:
             self.show_banner(res.error, tone="error")
 
+    def _pick_custom_project_icon(self) -> None:
+        if self._active_project is not None:
+            self._on_change_icon_for_key(self._active_project.key)
+
+    def _reset_custom_project_icon(self) -> None:
+        if self._active_project is not None:
+            self._on_reset_icon_for_key(self._active_project.key)
+
+    def _on_change_icon_for_key(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        if entry is None:
+            return
+        picked, _filt = QFileDialog.getOpenFileName(
+            self,
+            f"為 {entry.name} 選擇自訂圖示",
+            str(entry.path),
+            "Images (*.svg *.png *.ico *.webp *.jpg *.jpeg)",
+        )
+        if picked:
+            self.set_custom_project_icon(entry.path, picked)
+            self.show_banner(
+                f"已更新 {entry.name} 的本機自訂圖示（未修改 Repo 檔案）。",
+                tone="success",
+            )
+
+    def set_project_display_name(
+        self,
+        project_path: Path,
+        display_name: str | None,
+    ) -> None:
+        """Set or reset a project's local display name (never renames disk folder)."""
+        key = normalize_project_key(project_path)
+        self._config = apply_project_display_name_override(self._config, key, display_name)
+        self._persist_config()
+        self._apply_portfolio_config_in_place(update_active_header=True)
+        if self._active_project is not None and self._active_project.key == key:
+            self.scripts_env_view.set_project_display_name(self._active_project.name)
+            if not self.is_library_visible:
+                self._crumb_label.setText(self._active_project.name)
+        self._sync_running_alerts()
+
+    def _prompt_rename_active_project(self) -> None:
+        if self._active_project is not None:
+            self._on_rename_project_for_key(self._active_project.key)
+
+    def _on_rename_project_for_key(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        if entry is None:
+            return
+        text, ok = QInputDialog.getText(
+            self,
+            "重新命名專案顯示名稱",
+            f"輸入易讀的專案顯示名稱（留白則還原資料夾原名：{entry.path.name}）：\n"
+            "僅存於 gitit 本機設定，不會更動磁碟資料夾。",
+            text=entry.name,
+        )
+        if not ok:
+            return
+        clean = text.strip() or None
+        self.set_project_display_name(entry.path, clean)
+        if clean and clean != entry.path.name:
+            self.show_banner(
+                f"已將專案顯示名稱更新為「{clean}」（資料夾原名未更動）。",
+                tone="success",
+            )
+        else:
+            self.show_banner(f"已還原專案顯示名稱為「{entry.path.name}」。", tone="info")
+
+    def _on_reset_project_name_for_key(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        if entry is None:
+            return
+        self.set_project_display_name(entry.path, None)
+        self.show_banner(f"已還原專案顯示名稱為「{entry.path.name}」。", tone="info")
+
+    def _on_reset_icon_for_key(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        if entry is None:
+            return
+        self.set_custom_project_icon(entry.path, None)
+        self.show_banner(f"已還原 {entry.name} 為自動偵測圖示／幾何紋章。", tone="info")
+
+    def _toggle_active_pin(self) -> None:
+        if self._active_project is not None:
+            self._on_pin_toggled(self._active_project.key, not self._active_project.pinned)
+
     def _apply_portfolio_config_in_place(self, *, update_active_header: bool = False) -> None:
-        """Re-apply overrides & ordering to the sidebar immediately without jumping scroll."""
         previous_active_key = self._active_project.key if self._active_project else None
         self._projects = list(apply_config_to_projects(self._projects, self._config))
         self._projects_by_key = {p.key: p for p in self._projects}
@@ -1376,35 +2196,49 @@ class DevManagerWindow(QMainWindow):
             target_key = None
             switched_project = True
 
-        self.portfolio_panel.set_portfolio(
+        self.library_view.set_custom_icons(self._custom_icons_map())
+        self.library_view.set_folders(
+            self._config.folders,
+            pinned_order=self._config.ui_state.pinned_order,
+        )
+        self.library_view.set_portfolio(
             self._projects,
             categories,
             root_count=len(self._config.roots),
             selected_key=target_key,
             preserve_scroll=not switched_project,
         )
+        self._refresh_tray_menu()
+        if self.is_library_visible:
+            self._crumb_label.setText(self._library_crumb_text())
 
         if switched_project:
             if self._active_project is not None:
-                self._select_project(self._active_project)
+                self._select_project(self._active_project, enter_stage=False)
             else:
                 self._active_summary = None
+                self._active_commits = []
                 self._body_stack.setCurrentIndex(0)
                 self._update_header_actions()
             return
 
-        if update_active_header and self._active_project is not None and self._active_summary:
-            s = self._active_summary
-            if s.is_repo:
-                branch_text = s.branch or ("(no commits)" if not s.has_commits else "detached HEAD")
-                fallback_remote = "origin (未設定 upstream)" if s.has_remote else "無遠端 origin"
-                remote_text = s.upstream or fallback_remote
-                sync_text = f"↑{s.ahead} ↓{s.behind}" if s.upstream else ""
-                parts = [f"⎇ {branch_text}", remote_text]
-                if sync_text:
-                    parts.append(sync_text)
-                parts.append(f"Category: {self._active_project.category}")
-                self._git_meta_label.setText("  ·  ".join(parts))
+        if self._active_project is not None:
+            self._stage_pin_btn.setText("★" if self._active_project.pinned else "☆")
+            pin_color = (
+                self._tokens.accent_primary
+                if self._active_project.pinned
+                else self._tokens.text_muted
+            )
+            self._stage_pin_btn.setStyleSheet(f"color: {pin_color}; font-size: 18px; padding: 0px;")
+            if update_active_header:
+                self._project_title.setText(self._active_project.name)
+                self._project_title.setToolTip(
+                    f"資料夾原名：{self._active_project.path.name}"
+                    if self._active_project.name != self._active_project.path.name
+                    else ""
+                )
+                self._category_badge.setText(f"Category: {self._active_project.category}")
+            self._refresh_hero_icon_and_overview()
 
     def _update_project_override(
         self,
@@ -1434,7 +2268,122 @@ class DevManagerWindow(QMainWindow):
     def _on_pinned_reordered(self, ordered_keys: list[str]) -> None:
         self._config = reorder_pinned_projects(self._config, ordered_keys)
         self._persist_config()
+        self._projects = list(apply_config_to_projects(self._projects, self._config))
+        self._projects_by_key = {p.key: p for p in self._projects}
+        if not self.library_view.reorder_pinned_in_place(
+            self._projects,
+            folders=self._config.folders,
+            pinned_order=self._config.ui_state.pinned_order,
+        ):
+            self._apply_portfolio_config_in_place()
+        else:
+            self._refresh_tray_menu()
+
+    # ==================== Virtual App-Dock Folders ====================
+
+    def _on_folder_created(self, name: str, project_keys: list[str]) -> None:
+        self._config, created = create_project_folder(self._config, name, project_keys)
+        self._persist_config()
         self._apply_portfolio_config_in_place()
+        self.show_banner(
+            f"已建立虛擬資料夾「{created.name}」（{len(created.project_keys)} 個專案）。",
+            tone="success",
+        )
+
+    def _on_folder_renamed(self, folder_id: str, new_name: str) -> None:
+        self._config = rename_project_folder(self._config, folder_id, new_name)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+
+    def _on_folder_deleted(self, folder_id: str) -> None:
+        target = next((f for f in self._config.folders if f.id == folder_id), None)
+        self._config = delete_project_folder(self._config, folder_id)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+        if target is not None:
+            self.show_banner(
+                f"已解散資料夾「{target.name}」，內部專案已回到總庫（硬碟檔案不受影響）。",
+                tone="info",
+            )
+
+    def _on_folder_pin_toggled(self, folder_id: str, pinned: bool) -> None:
+        self._config = set_folder_pinned(self._config, folder_id, pinned)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+
+    def _on_folder_category_reassigned(self, folder_id: str, category_label: str) -> None:
+        cats = list(self._config.categories)
+        if category_label and not any(c.label == category_label for c in cats):
+            cats.append(CategoryDef(id=category_label, label=category_label, order=len(cats)))
+            self._config = replace(self._config, categories=tuple(cats))
+        self._config = set_folder_category(self._config, folder_id, category_label)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+
+    def _on_project_folder_assigned(self, project_key: str, folder_id: object) -> None:
+        target_fid = str(folder_id) if isinstance(folder_id, str) and folder_id.strip() else None
+        self._config = assign_project_to_folder(self._config, project_key, target_fid)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+
+    def _on_folder_projects_reordered(self, folder_id: str, ordered_keys: list[str]) -> None:
+        self._config = reorder_folder_projects(self._config, folder_id, ordered_keys)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+
+    # ==================== Batch Multi-Select Operations ====================
+
+    def _on_batch_pin_requested(self, tokens: list[str], pinned: bool) -> None:
+        self._config = set_items_pinned(self._config, tokens, pinned)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+        action = "釘選" if pinned else "取消釘選"
+        self.show_banner(f"已批次{action} {len(tokens)} 個項目。", tone="success")
+
+    def _on_batch_folder_assigned(self, project_keys: list[str], folder_id: object) -> None:
+        target_fid = str(folder_id) if isinstance(folder_id, str) and folder_id.strip() else None
+        self._config = assign_projects_to_folder(self._config, project_keys, target_fid)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+        if target_fid is None:
+            self.show_banner(
+                f"已將 {len(project_keys)} 個專案移出資料夾。",
+                tone="info",
+            )
+        else:
+            folder = next((f for f in self._config.folders if f.id == target_fid), None)
+            label = folder.name if folder is not None else target_fid
+            self.show_banner(
+                f"已將 {len(project_keys)} 個專案移入資料夾「{label}」。",
+                tone="success",
+            )
+
+    def _on_batch_category_reassigned(self, project_keys: list[str], category_label: str) -> None:
+        self._config = set_projects_category(self._config, project_keys, category_label)
+        self._persist_config()
+        self._apply_portfolio_config_in_place(update_active_header=True)
+        self.show_banner(
+            f"已將 {len(project_keys)} 個專案分類變更為「{category_label}」。",
+            tone="success",
+        )
+
+    def _on_batch_hide_requested(self, project_keys: list[str]) -> None:
+        self._config = set_projects_hidden(self._config, project_keys, True)
+        self._persist_config()
+        self._apply_portfolio_config_in_place()
+        self.show_banner(
+            f"已隱藏 {len(project_keys)} 個專案（可至 Settings 還原）。",
+            tone="info",
+        )
+
+    def _on_batch_sync_requested(self, project_keys: list[str]) -> None:
+        entries = [self._projects_by_key[k] for k in project_keys if k in self._projects_by_key]
+        if not entries:
+            return
+        for entry in entries:
+            self.library_view.set_project_syncing(entry.key, True)
+            self._load_portfolio_badge(entry, self._portfolio_gen, track_batch=False)
+        self.show_banner(f"正在同步選取的 {len(entries)} 個專案狀態…", tone="info")
 
     def _on_category_reassigned(self, project_key: str, category_label: str) -> None:
         self._update_project_override(
@@ -1470,6 +2419,7 @@ class DevManagerWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.created_dir is not None:
             self.show_banner(f"已建立新專案：{dlg.created_dir}", tone="success")
             self.refresh_portfolio(select_path=dlg.created_dir)
+            self._show_project_stage()
 
     def open_clone_dialog(self) -> None:
         dlg = GitHubCloneDialog(
@@ -1482,6 +2432,7 @@ class DevManagerWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted and dlg.cloned_dir is not None:
             self.show_banner(f"已完成 Clone：{dlg.cloned_dir}", tone="success")
             self.refresh_portfolio(select_path=dlg.cloned_dir)
+            self._show_project_stage()
 
     def open_uv_tools_manager(self) -> None:
         dlg = GlobalUvToolsDialog(parent=self)
@@ -1513,6 +2464,8 @@ class DevManagerWindow(QMainWindow):
         key = normalize_project_key(project_dir)
         self._config = set_project_custom_scripts(self._config, key, scripts)
         self._persist_config()
+        self._update_launch_button()
+        self._refresh_hero_icon_and_overview()
 
     def _on_script_order_changed(
         self,
@@ -1522,6 +2475,36 @@ class DevManagerWindow(QMainWindow):
         key = normalize_project_key(project_dir)
         self._config = set_project_script_order(self._config, key, ordered_ids)
         self._persist_config()
+        self._update_launch_button()
+        self._refresh_hero_icon_and_overview()
+
+    def _on_script_label_changed(
+        self,
+        project_dir: Path,
+        script_id: str,
+        label: str | None,
+    ) -> None:
+        key = normalize_project_key(project_dir)
+        self._config = set_project_script_label(self._config, key, script_id, label)
+        self._persist_config()
+        self._update_launch_button()
+        self._refresh_hero_icon_and_overview()
+
+    def _on_script_prefer_terminal_changed(
+        self,
+        project_dir: Path,
+        script_id: str,
+        prefer_terminal: bool | None,
+    ) -> None:
+        key = normalize_project_key(project_dir)
+        self._config = set_project_script_prefer_terminal(
+            self._config,
+            key,
+            script_id,
+            prefer_terminal,
+        )
+        self._persist_config()
+        self._refresh_hero_icon_and_overview()
 
     def _quick_add_root(self) -> None:
         dlg = WorkspaceRootDialog(parent=self)
@@ -1532,12 +2515,350 @@ class DevManagerWindow(QMainWindow):
             current_path = self._active_project.path if self._active_project else None
             self.refresh_portfolio(select_path=current_path, preserve_scroll=True)
 
+    # ==================== Application Dock: Routines & Alive ====================
+
+    def open_routine_manager(self) -> None:
+        current_rid = self.library_view.selected_routine_id() or None
+        dlg = RoutineEditorDialog(
+            self._config,
+            self._projects,
+            initial_routine_id=current_rid,
+            preselected_keys=self.library_view.selected_project_keys(),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._config = replace(self._config, routines=dlg.result_routines())
+        self._persist_config()
+        self.library_view.set_routines(self._config.routines)
+        self._refresh_tray_menu()
+        self.show_banner(
+            f"已儲存 {len(self._config.routines)} 組 Routine 設定。",
+            tone="success",
+        )
+
+    def _sync_running_alerts(self) -> None:
+        sessions = self.scripts_env_view.running_inline_sessions()
+        active_is_running = self._active_project is not None and any(
+            s.project_key == self._active_project.key for s in sessions
+        )
+        self.tabs.setTabText(
+            self._scripts_tab_index,
+            "● Scripts && Env" if active_is_running else "Scripts && Env",
+        )
+
+        self._running_alert_menu.clear()
+        if not sessions:
+            self.running_alert_btn.setVisible(False)
+            self.running_alert_btn.setToolTip("")
+            return
+
+        self.running_alert_btn.setVisible(True)
+        if len(sessions) == 1:
+            self.running_alert_btn.setText(f"● 執行中：{sessions[0].project_name}")
+        else:
+            self.running_alert_btn.setText(f"● {len(sessions)} 個 Live Output 執行中")
+
+        tooltip_lines = [f"{s.project_name}: {s.command} (PID {s.pid})" for s in sessions]
+        self.running_alert_btn.setToolTip(
+            "仍有 Live Output 指令執行中（點擊查看或停止）：\n" + "\n".join(tooltip_lines)
+        )
+
+        for session in sessions:
+            short_cmd = (
+                session.command if len(session.command) <= 42 else f"{session.command[:39]}…"
+            )
+            self._running_alert_menu.addAction(
+                f"▸ 檢視 {session.project_name} — {short_cmd}",
+                lambda _checked=False, key=session.project_key: self._jump_to_running_console(key),
+            )
+            self._running_alert_menu.addAction(
+                f"⏹ 停止 {session.project_name}",
+                lambda _checked=False, key=session.project_key: self._stop_running_inline_session(
+                    key
+                ),
+            )
+        if len(sessions) > 1:
+            self._running_alert_menu.addSeparator()
+            self._running_alert_menu.addAction(
+                f"⏹ 全部停止 ({len(sessions)})",
+                self._stop_all_running_inline_sessions,
+            )
+
+    def _jump_to_running_console(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        if entry is None:
+            return
+        self._select_project(entry, enter_stage=True)
+        self.tabs.setCurrentWidget(self.scripts_env_view)
+
+    def _stop_running_inline_session(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        name = entry.name if entry is not None else project_key
+        if self.scripts_env_view.stop_project_process(project_key):
+            self.show_banner(f"已停止 {name} 的 Live Output 行程。", tone="info")
+
+    def _stop_all_running_inline_sessions(self) -> None:
+        stopped = self.scripts_env_view.stop_all_processes()
+        if stopped:
+            self.show_banner(f"已停止 {stopped} 個 Live Output 行程。", tone="info")
+
+    def _prompt_close_running_inline(
+        self,
+        sessions: Sequence[RunningInlineSession],
+    ) -> bool:
+        lines = [f"• {s.project_name}: {s.command} (PID {s.pid})" for s in sessions]
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("仍有 Live Output 指令執行中")
+        box.setText(
+            f"目前有 {len(sessions)} 個專案的 Live Output 仍在執行中：\n\n"
+            + "\n".join(lines)
+            + "\n\n關閉 gitit 會直接終止這些行程，確定要結束並關閉嗎？"
+        )
+        stop_btn = box.addButton("結束並關閉", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is stop_btn
+
+    def _on_inline_process_state_changed(
+        self,
+        project_key: str,
+        running: bool,
+        pid: int,
+    ) -> None:
+        if running:
+            self._alive_statuses[project_key] = AliveStatus(
+                alive=True,
+                pid=pid or None,
+                matched_by="inline_console",
+            )
+        else:
+            existing = self._alive_statuses.get(project_key)
+            if existing is not None and existing.matched_by == "inline_console":
+                self._alive_statuses.pop(project_key, None)
+        self.library_view.set_alive_statuses(self._alive_statuses)
+        self._sync_running_alerts()
+        self._refresh_tray_menu()
+
+    def refresh_alive_statuses(self) -> None:
+        """Probe all projects using Dual-Track Check Alive without blocking the UI thread."""
+        projects_snap = list(self._projects)
+        cfg_snap = self._config
+        pids_path = self._pids_path
+
+        def _worker() -> dict[str, AliveStatus]:
+            return check_all_projects_alive(projects_snap, cfg_snap, pids_path=pids_path)
+
+        def _on_ok(result: dict[str, AliveStatus]) -> None:
+            for key, pid in self.scripts_env_view.running_inline_processes().items():
+                result.setdefault(
+                    key,
+                    AliveStatus(alive=True, pid=pid or None, matched_by="inline_console"),
+                )
+            self._alive_statuses = result
+            self.library_view.set_alive_statuses(result)
+            self._refresh_tray_menu()
+            if self._active_project is not None:
+                self._update_launch_button()
+            self.show_banner(
+                f"Check Alive 完成：目前偵測到 {len(result)} 個專案正在執行中。",
+                tone="info",
+            )
+
+        self._runner.submit(_worker, on_success=_on_ok)
+
+    def dock_launch_project(self, project_key: str) -> None:
+        """Launch a project's top script detached with duplicate-launch Alive guard."""
+        entry = self._projects_by_key.get(project_key)
+        if entry is None:
+            return
+        from gitit.scripts_ops import discover_project_scripts
+
+        scripts = discover_project_scripts(
+            entry.path,
+            custom_scripts=get_project_custom_scripts(self._config, entry.key),
+            script_order=get_project_script_order(self._config, entry.key),
+        )
+        if not scripts:
+            self.show_banner(
+                f"{entry.name} 尚未設定啟動指令；已改為在 VS Code 開啟。",
+                tone="info",
+            )
+            self._launch_tool(entry.path, "editor")
+            return
+        saved_id, _saved_in_term = get_project_launch_pref(self._config, entry.key)
+        chosen = (
+            next((sc for sc in scripts if sc.script_id == saved_id), None) if saved_id else None
+        )
+        if chosen is None:
+            chosen = scripts[0]
+        cmd = chosen.command
+        sig = derive_alive_signature(cmd)
+        pids_path = self._pids_path
+
+        def _worker() -> tuple[str, AliveStatus | None, str | None]:
+            st = check_project_alive(entry.key, signature=sig)
+            if st.alive:
+                return "already_alive", st, None
+            ok, pid, err = spawn_detached_project_command(
+                entry.path,
+                cmd,
+                pids_path=pids_path,
+            )
+            if not ok:
+                return "failed", None, err
+            return "launched", AliveStatus(alive=True, pid=pid, matched_by="tracked_pid"), None
+
+        def _on_ok(payload: tuple[str, AliveStatus | None, str | None]) -> None:
+            kind, st, err = payload
+            if kind == "already_alive" and st is not None:
+                self._alive_statuses[entry.key] = st
+                self.library_view.set_alive_statuses(self._alive_statuses)
+                self._refresh_tray_menu()
+                self.show_banner(
+                    f"防重複啟動：{entry.name} 已在執行中（PID {st.pid}）。",
+                    tone="info",
+                )
+            elif kind == "launched" and st is not None:
+                self._alive_statuses[entry.key] = st
+                self.library_view.set_alive_statuses(self._alive_statuses)
+                self._refresh_tray_menu()
+                self.show_banner(
+                    f"已於背景啟動 {entry.name}（PID {st.pid}）。",
+                    tone="success",
+                )
+            else:
+                self.show_banner(f"啟動 {entry.name} 失敗：{err}", tone="error")
+
+        self._runner.submit(_worker, on_success=_on_ok)
+
+    def dock_stop_project(self, project_key: str) -> None:
+        entry = self._projects_by_key.get(project_key)
+        ok, msg = stop_tracked_project(project_key, pids_path=self._pids_path)
+        if ok:
+            self._alive_statuses.pop(project_key, None)
+            self.library_view.set_alive_statuses(self._alive_statuses)
+            self._refresh_tray_menu()
+            if self._active_project is not None and self._active_project.key == project_key:
+                self._update_launch_button()
+        label = entry.name if entry else project_key
+        self.show_banner(f"{label}：{msg}", tone="success" if ok else "warning")
+
+    def sync_routine_by_id(self, routine_id: str) -> bool:
+        """Run safe batch Git sync for a named Routine on a background thread."""
+        routine = find_routine(self._config, routine_id)
+        if routine is None:
+            self.show_banner(f"找不到 Routine：{routine_id}", tone="warning")
+            return False
+        proj_map = dict(self._projects_by_key)
+        cfg_snap = self._config
+        git_factory = self._git_factory
+        self.show_banner(f"正在批次同步 Routine「{routine.name}」…", tone="info")
+
+        def _worker() -> RoutineSyncReport:
+            return sync_routine(
+                routine,
+                proj_map,
+                config=cfg_snap,
+                git_factory=git_factory,
+            )
+
+        def _on_ok(report: RoutineSyncReport) -> None:
+            for item in report.items:
+                entry = self._projects_by_key.get(item.project_key)
+                if entry is not None:
+                    self._load_portfolio_badge(entry, self._portfolio_gen, track_batch=False)
+            attention = report.attention_items
+            lines = [f"[{i.status}] {i.project_name}: {i.detail}" for i in report.items]
+            detail_text = "\n".join(lines)
+            if attention:
+                self.show_banner(
+                    f"Routine「{routine.name}」同步完成：{len(attention)} 個專案需手動檢查。",
+                    tone="warning",
+                    detail=detail_text,
+                )
+            else:
+                self.show_banner(
+                    f"Routine「{routine.name}」同步完成（{len(report.items)} 項全部正常）。",
+                    tone="success",
+                    detail=detail_text,
+                )
+
+        self._runner.submit(_worker, on_success=_on_ok)
+        return True
+
+    def run_routine_by_id(self, routine_id: str, *, include_sync: bool = True) -> bool:
+        """Execute a named Routine (batch sync + alive-guarded launches) in background."""
+        routine = find_routine(self._config, routine_id)
+        if routine is None:
+            self.show_banner(f"找不到 Routine：{routine_id}", tone="warning")
+            return False
+        proj_map = dict(self._projects_by_key)
+        cfg_snap = self._config
+        pids_path = self._pids_path
+        git_factory = self._git_factory
+        self.show_banner(f"正在執行 Routine「{routine.name}」…", tone="info")
+
+        def _worker() -> RoutineRunReport:
+            return run_routine(
+                routine,
+                proj_map,
+                cfg_snap,
+                include_sync=include_sync,
+                pids_path=pids_path,
+                git_factory=git_factory,
+                terminal_runner=lambda p, cmd: (
+                    (res := run_command_in_terminal(p, cmd, cfg_snap.tools)).ok,
+                    res.error,
+                ),
+            )
+
+        def _on_ok(report: RoutineRunReport) -> None:
+            detail_lines: list[str] = []
+            attn = 0
+            if report.sync_report is not None:
+                attn = len(report.sync_report.attention_items)
+                detail_lines.extend(
+                    f"[sync:{i.status}] {i.project_name}: {i.detail}"
+                    for i in report.sync_report.items
+                )
+                for item in report.sync_report.items:
+                    entry = self._projects_by_key.get(item.project_key)
+                    if entry is not None:
+                        self._load_portfolio_badge(entry, self._portfolio_gen, track_batch=False)
+            for launch in report.launches:
+                detail_lines.append(
+                    f"[launch:{launch.status}] {launch.project_name}: {launch.detail}"
+                )
+                if launch.status in ("already_alive", "launched") and launch.pid:
+                    self._alive_statuses[launch.project_key] = AliveStatus(
+                        alive=True,
+                        pid=launch.pid,
+                        matched_by="tracked_pid"
+                        if launch.status == "launched"
+                        else "process_match",
+                    )
+            self.library_view.set_alive_statuses(self._alive_statuses)
+            self._refresh_tray_menu()
+            tone = "warning" if attn > 0 else "success"
+            summary = f"Routine「{routine.name}」完成（啟動項目 {len(report.launches)}）"
+            if attn > 0:
+                summary += f"，{attn} 個 Git 專案需注意"
+            self.show_banner(summary, tone=tone, detail="\n".join(detail_lines))
+
+        self._runner.submit(_worker, on_success=_on_ok)
+        return True
+
     def open_settings(self) -> None:
         dlg = SettingsDialog(self._config, parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self._config = dlg.result_config()
         self._persist_config()
+        self._sync_tray_state()
         tokens, warn = resolve_theme(
             self._config.appearance.active_theme_id,
             self._config.appearance.external_theme_pack_path,
@@ -1566,6 +2887,7 @@ class DevManagerWindow(QMainWindow):
                 return False
             self._focus_window()
             self.refresh_portfolio(select_path=target)
+            self._show_project_stage()
             return True
 
         if cmd == "apply_theme":
@@ -1600,6 +2922,21 @@ class DevManagerWindow(QMainWindow):
                 return True
             return False
 
+        if cmd == "run_routine":
+            raw_name = payload.get("name") or payload.get("id")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                return False
+            return self.run_routine_by_id(
+                raw_name.strip(),
+                include_sync=bool(payload.get("sync", True)),
+            )
+
+        if cmd == "sync_routine":
+            raw_name = payload.get("name") or payload.get("id")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                return False
+            return self.sync_routine_by_id(raw_name.strip())
+
         return False
 
     def _focus_window(self) -> None:
@@ -1623,6 +2960,25 @@ class DevManagerWindow(QMainWindow):
         else:
             self.showMaximized()
 
+    def _update_responsive_hero(self) -> None:
+        w = self.width()
+        stacked = w < 1000
+        target_dir = (
+            QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight
+        )
+        if self._hero_main_layout.direction() != target_dir:
+            self._hero_main_layout.setDirection(target_dir)
+        self._launch_row.setStretch(0, 0 if stacked else 1)
+        self._tools_flow.set_align_right(not stacked)
+        horiz = 16 if w < 860 else 24
+        self._hero_outer.setContentsMargins(horiz, 12 if stacked else 14, horiz, 14)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_responsive_hero()
+        if self._toast.isVisible():
+            self._toast.reposition()
+
     def _hit_test_resize_edges(self, pos: QPoint) -> Qt.Edge:
         edges = Qt.Edge(0)
         if self.isMaximized():
@@ -1634,7 +2990,6 @@ class DevManagerWindow(QMainWindow):
         elif pos.x() >= w - m:
             edges |= Qt.Edge.RightEdge
         if pos.y() <= m:
-            # Avoid stealing clicks on top-right window control buttons
             if pos.x() < w - 132:
                 edges |= Qt.Edge.TopEdge
         elif pos.y() >= h - m:
@@ -1683,7 +3038,7 @@ class DevManagerWindow(QMainWindow):
     def _persist_status_cache(self) -> None:
         with contextlib.suppress(OSError):
             save_status_cache(
-                self.portfolio_panel.cached_summaries(),
+                self.library_view.cached_summaries(),
                 self._status_cache_path,
                 last_synced_at=self._last_synced_at,
             )
@@ -1698,7 +3053,6 @@ class DevManagerWindow(QMainWindow):
         if event.type() != QEvent.Type.ActivationChange:
             return
         if not self.isActiveWindow():
-            # Only mark external deactivation when focus actually left this Qt application
             if QApplication.activeWindow() is None:
                 self._was_app_inactive = True
             return
@@ -1718,9 +3072,48 @@ class DevManagerWindow(QMainWindow):
         if self.isActiveWindow() and not self._busy and self._active_project is not None:
             self.refresh_active_project(silent=True)
 
+    def _ensure_native_taskbar_icon(self) -> None:
+        hwnd = int(self.winId())
+        if self._taskbar_binding is not None and self._taskbar_binding.hwnd == hwnd:
+            return
+        if self._taskbar_binding is not None:
+            release_windows_taskbar_icon(self._taskbar_binding)
+            self._taskbar_binding = None
+        self._taskbar_binding = apply_windows_taskbar_icon(
+            hwnd,
+            ensure_app_icon_ico_file(),
+            display_name=self.windowTitle(),
+        )
+
+    def setVisible(self, visible: bool) -> None:  # noqa: N802 (Qt override)
+        if visible:
+            self._ensure_native_taskbar_icon()
+        super().setVisible(visible)
+
     def closeEvent(self, event: Any) -> None:  # noqa: N802 (Qt override)
+        running_sessions = self.scripts_env_view.running_inline_sessions()
+        if self.is_tray_mode_active and not self._quit_requested and self.isVisible():
+            event.ignore()
+            self.hide()
+            msg = "已縮小至系統匣背景待命；右鍵系統匣圖示可執行 Routine 或完全退出。"
+            if running_sessions:
+                msg = (
+                    f"已縮小至系統匣；{len(running_sessions)} 個 Live Output 行程會持續在背景執行。"
+                )
+            self._tray.show_message("gitit Application Dock", msg)
+            return
+        if running_sessions:
+            confirmer = self._confirm_close_running or self._prompt_close_running_inline
+            if not confirmer(running_sessions):
+                self._quit_requested = False
+                event.ignore()
+                return
+        release_windows_taskbar_icon(self._taskbar_binding)
+        self._taskbar_binding = None
         self._focus_timer.stop()
         self._refresh_hint_timer.stop()
+        self._toast.shutdown()
+        self._tray.shutdown()
         self.files_view.shutdown()
         self.scripts_env_view.shutdown()
         self._persist_config()
