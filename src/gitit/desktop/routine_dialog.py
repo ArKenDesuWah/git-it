@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from PySide6.QtCore import QMimeData, QPoint, Qt, Signal
 from PySide6.QtGui import (
@@ -105,32 +106,102 @@ def _would_create_cycle(
     return False
 
 
+class _CollapsibleGroupHeader(QFrame):
+    """Collapsible Library group header (`★ 已釘選` / `📁 Folder` / `分類`) with bulk add."""
+
+    toggled = Signal(str)  # group_id
+    add_all_clicked = Signal(list)  # list[str] project keys
+
+    def __init__(
+        self,
+        group_id: str,
+        title: str,
+        project_keys: Sequence[str],
+        *,
+        collapsed: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.group_id = group_id
+        self.project_keys = list(project_keys)
+        self._title = title
+        self._collapsed = collapsed
+        self.setObjectName("previewBox")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 4, 8, 4)
+        row.setSpacing(6)
+
+        self._label = QLabel("")
+        self._label.setObjectName("sectionTitle")
+        row.addWidget(self._label, 1)
+
+        self.add_all_btn = QPushButton("＋ 加入整組")
+        self.add_all_btn.setProperty("variant", "link")
+        self.add_all_btn.clicked.connect(lambda: self.add_all_clicked.emit(list(self.project_keys)))
+        row.addWidget(self.add_all_btn)
+        self._sync_label()
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = collapsed
+        self._sync_label()
+
+    def set_count(self, count: int) -> None:
+        arrow = "▸" if self._collapsed else "▾"
+        self._label.setText(f"{arrow} {self._title} ({count})")
+
+    def _sync_label(self) -> None:
+        self.set_count(len(self.project_keys))
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if not isinstance(child, QAbstractButton):
+                self.toggled.emit(self.group_id)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+
 class _SyncProjectRow(QFrame):
     """Lightweight checkbox row for Tab 0: Sync & Pull project set."""
 
     changed = Signal()
+    toggled_checked = Signal(str, bool)
 
     def __init__(
         self,
         entry: ProjectEntry,
         checked: bool,
+        *,
+        folder_name: str | None = None,
+        is_pinned: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.entry = entry
+        self.folder_name = folder_name or ""
+        self.is_pinned = bool(is_pinned)
         self.setObjectName("scriptRow")
 
         row = QHBoxLayout(self)
         row.setContentsMargins(10, 7, 10, 7)
         row.setSpacing(8)
 
-        self.sync_check = QCheckBox(f"{entry.name}")
+        prefix = "★ " if self.is_pinned else ""
+        self.sync_check = QCheckBox(f"{prefix}{entry.name}")
         nf = self.sync_check.font()
         nf.setBold(True)
         self.sync_check.setFont(nf)
         self.sync_check.setChecked(checked)
-        self.sync_check.toggled.connect(lambda _c: self.changed.emit())
+        self.sync_check.toggled.connect(self._on_toggled)
         row.addWidget(self.sync_check)
+
+        if self.folder_name:
+            f_badge = QLabel(f"📁 {self.folder_name}")
+            f_badge.setObjectName("statusPill")
+            row.addWidget(f_badge)
 
         cat_lbl = QLabel(entry.category)
         cat_lbl.setObjectName("mutedText")
@@ -141,6 +212,10 @@ class _SyncProjectRow(QFrame):
             badge = QLabel(entry.stack_tags[0])
             badge.setObjectName("badgeStack")
             row.addWidget(badge)
+
+    def _on_toggled(self, checked: bool) -> None:
+        self.toggled_checked.emit(self.entry.key, checked)
+        self.changed.emit()
 
 
 _ROUTINE_ROW_MIME = "application/x-gitit-routine-project"
@@ -234,10 +309,15 @@ class _OpenProjectRow(QFrame):
         entry: ProjectEntry,
         config: WorkspaceConfig,
         existing: RoutineItemDef | None,
+        *,
+        folder_name: str | None = None,
+        is_pinned: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.entry = entry
+        self.folder_name = folder_name or ""
+        self.is_pinned = bool(is_pinned)
         self._drag_start_pos: QPoint | None = None
         self.setObjectName("scriptRow")
 
@@ -258,12 +338,18 @@ class _OpenProjectRow(QFrame):
         self.order_badge.setObjectName("badgeLaunch")
         top.addWidget(self.order_badge)
 
-        self.open_check = QCheckBox(f"{entry.name}")
+        prefix = "★ " if self.is_pinned else ""
+        self.open_check = QCheckBox(f"{prefix}{entry.name}")
         nf = self.open_check.font()
         nf.setBold(True)
         self.open_check.setFont(nf)
         self.open_check.setChecked(bool(existing is not None and existing.launch_enabled))
         top.addWidget(self.open_check)
+
+        if self.folder_name:
+            f_badge = QLabel(f"📁 {self.folder_name}")
+            f_badge.setObjectName("statusPill")
+            top.addWidget(f_badge)
 
         cat_lbl = QLabel(entry.category)
         cat_lbl.setObjectName("mutedText")
@@ -636,12 +722,13 @@ class RoutineEditorDialog(QDialog):
         projects: Sequence[ProjectEntry],
         *,
         initial_routine_id: str | None = None,
+        initial_tab: int | None = None,
         preselected_keys: Sequence[str] = (),
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("管理 Routines — gitit Application Dock")
-        self.setMinimumSize(900, 620)
+        self.setMinimumSize(920, 640)
 
         self._config = config
         self._projects = list(projects)
@@ -649,10 +736,36 @@ class RoutineEditorDialog(QDialog):
             normalize_project_key(k) for k in preselected_keys if str(k).strip()
         ]
         self._routines: list[RoutineDef] = list(config.routines)
+        self._folder_id_by_key: dict[str, str] = {}
+        self._folder_name_by_key: dict[str, str] = {}
+        self._pinned_keys: set[str] = {p.key for p in self._projects if p.pinned}
+        for folder in self._config.folders:
+            for mk in folder.project_keys:
+                nkey = normalize_project_key(mk)
+                self._folder_id_by_key[nkey] = folder.id
+                self._folder_name_by_key[nkey] = folder.name
+                if folder.pinned:
+                    self._pinned_keys.add(nkey)
+
+        self._categories: list[str] = sorted(
+            {p.category for p in self._projects if p.category},
+            key=str.casefold,
+        )
+        # Default collapse categories when portfolio is large so Library groups stay scannable
+        self._collapsed_groups: set[str] = set()
+        if len(self._config.folders) > 4:
+            for folder in self._config.folders:
+                self._collapsed_groups.add(f"folder:{folder.id}")
+        if len(self._projects) >= 10:
+            for cat in self._categories:
+                self._collapsed_groups.add(f"category:{cat}")
+
         self._sync_rows: list[_SyncProjectRow] = []
         self._sync_row_map: dict[str, _SyncProjectRow] = {}
+        self._sync_group_map: dict[str, tuple[_CollapsibleGroupHeader, list[_SyncProjectRow]]] = {}
         self._open_rows: list[_OpenProjectRow] = []
         self._open_row_map: dict[str, _OpenProjectRow] = {}
+        self._open_group_map: dict[str, tuple[_CollapsibleGroupHeader, list[_OpenProjectRow]]] = {}
         self._include_rows: list[_IncludeRoutineRow] = []
         self._current_index = -1
 
@@ -708,9 +821,23 @@ class RoutineEditorDialog(QDialog):
         tools_row = QHBoxLayout()
         tools_row.setSpacing(8)
         self.filter_input = QLineEdit()
-        self.filter_input.setPlaceholderText("搜尋專案名稱或分類…")
+        self.filter_input.setPlaceholderText("搜尋專案名稱、資料夾或分類…")
         self.filter_input.setClearButtonEnabled(True)
         self.filter_input.textChanged.connect(self._apply_project_filter)
+
+        self.scope_combo = QComboBox()
+        self.scope_combo.setMinimumWidth(150)
+        self.scope_combo.addItem("全部範圍", "all")
+        if self._pinned_keys:
+            self.scope_combo.addItem("★ 已釘選", "pinned")
+        for folder in self._config.folders:
+            self.scope_combo.addItem(f"📁 {folder.name}", f"folder:{folder.id}")
+        for cat in self._categories:
+            self.scope_combo.addItem(f"分類：{cat}", f"category:{cat}")
+        self.scope_combo.currentIndexChanged.connect(
+            lambda _i: self._apply_project_filter(self.filter_input.text())
+        )
+
         self.only_checked_check = QCheckBox("僅顯示已勾選")
         self.only_checked_check.toggled.connect(
             lambda _c: self._apply_project_filter(self.filter_input.text())
@@ -721,6 +848,7 @@ class RoutineEditorDialog(QDialog):
         self._quick_add_btn.setMenu(self._quick_add_menu)
 
         tools_row.addWidget(self.filter_input, 1)
+        tools_row.addWidget(self.scope_combo)
         tools_row.addWidget(self.only_checked_check)
         tools_row.addWidget(self._quick_add_btn)
         right_layout.addLayout(tools_row)
@@ -802,8 +930,18 @@ class RoutineEditorDialog(QDialog):
             self.routine_list.setCurrentRow(target_idx)
         else:
             self._update_tab_counts()
+        if initial_tab is not None and 0 <= initial_tab < self.editor_tabs.count():
+            self.editor_tabs.setCurrentIndex(initial_tab)
 
     # ==================== Public Seams ====================
+
+    def set_scope_filter(self, scope_token: str) -> bool:
+        """Select a Library scope filter (`all`, `pinned`, `folder:<id>`, `category:<name>`)."""
+        idx = self.scope_combo.findData(scope_token)
+        if idx < 0:
+            return False
+        self.scope_combo.setCurrentIndex(idx)
+        return True
 
     def create_routine(self, name: str) -> RoutineDef | None:
         """Create and select a new empty named Routine."""
@@ -910,14 +1048,83 @@ class RoutineEditorDialog(QDialog):
         self._open_rows = [*enabled, *unchecked]
         self._rebuild_open_layout()
 
-    def _rebuild_open_layout(self) -> None:
-        while self._open_layout.count():
-            item = self._open_layout.takeAt(0)
+    def _group_rows_by_library(
+        self,
+        rows: Sequence[Any],
+    ) -> list[tuple[str, str, list[Any]]]:
+        """Partition unchecked project rows into Library hierarchy: Pinned → Folders → Category."""
+        pinned_rows: list[Any] = []
+        folder_buckets: dict[str, list[Any]] = {f.id: [] for f in self._config.folders}
+        cat_buckets: dict[str, list[Any]] = {}
+
+        for row in rows:
+            key = row.entry.key
+            if key in self._pinned_keys:
+                pinned_rows.append(row)
+            elif key in self._folder_id_by_key and self._folder_id_by_key[key] in folder_buckets:
+                folder_buckets[self._folder_id_by_key[key]].append(row)
+            else:
+                cat_buckets.setdefault(row.entry.category, []).append(row)
+
+        groups: list[tuple[str, str, list[Any]]] = []
+        if pinned_rows:
+            groups.append(("pinned", "★ 已釘選", pinned_rows))
+        for folder in self._config.folders:
+            bucket = folder_buckets[folder.id]
+            if bucket:
+                groups.append((f"folder:{folder.id}", f"📁 {folder.name}", bucket))
+        groups.extend(
+            (f"category:{cat}", f"分類：{cat}", cat_buckets[cat])
+            for cat in sorted(cat_buckets, key=str.casefold)
+        )
+        return groups
+
+    def _toggle_group_collapsed(self, group_id: str) -> None:
+        if group_id in self._collapsed_groups:
+            self._collapsed_groups.remove(group_id)
+        else:
+            self._collapsed_groups.add(group_id)
+        self._apply_project_filter(self.filter_input.text())
+
+    def _clear_layout_keep_rows(self, layout: QVBoxLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
             if item is None:
                 continue
             w = item.widget()
-            if w is None and item.layout() is not None:
+            if isinstance(w, _CollapsibleGroupHeader):
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+            elif w is None and item.layout() is not None:
                 item.layout().deleteLater()
+
+    def _rebuild_sync_layout(self) -> None:
+        self._clear_layout_keep_rows(self._sync_layout)
+        self._sync_group_map.clear()
+        checked = [r for r in self._sync_rows if r.sync_check.isChecked()]
+        unchecked = [r for r in self._sync_rows if not r.sync_check.isChecked()]
+        for row in checked:
+            self._sync_layout.addWidget(row)
+        for gid, title, g_rows in self._group_rows_by_library(unchecked):
+            header = _CollapsibleGroupHeader(
+                gid,
+                title,
+                [r.entry.key for r in g_rows],
+                collapsed=(gid in self._collapsed_groups),
+            )
+            header.toggled.connect(self._toggle_group_collapsed)
+            header.add_all_clicked.connect(lambda keys: self._batch_set_tab(0, keys, True))
+            self._sync_group_map[gid] = (header, g_rows)
+            self._sync_layout.addWidget(header)
+            for row in g_rows:
+                self._sync_layout.addWidget(row)
+        self._sync_layout.addStretch(1)
+        self._apply_project_filter(self.filter_input.text())
+
+    def _rebuild_open_layout(self) -> None:
+        self._clear_layout_keep_rows(self._open_layout)
+        self._open_group_map.clear()
         enabled = [r for r in self._open_rows if r.open_check.isChecked()]
         unchecked = [r for r in self._open_rows if not r.open_check.isChecked()]
         total_enabled = len(enabled)
@@ -926,9 +1133,20 @@ class RoutineEditorDialog(QDialog):
             self._open_layout.addWidget(row)
         self._unchecked_divider.setVisible(bool(enabled and unchecked))
         self._open_layout.addWidget(self._unchecked_divider)
-        for row in unchecked:
-            row.set_order_position(None, total_enabled)
-            self._open_layout.addWidget(row)
+        for gid, title, g_rows in self._group_rows_by_library(unchecked):
+            header = _CollapsibleGroupHeader(
+                gid,
+                title,
+                [r.entry.key for r in g_rows],
+                collapsed=(gid in self._collapsed_groups),
+            )
+            header.toggled.connect(self._toggle_group_collapsed)
+            header.add_all_clicked.connect(lambda keys: self._batch_set_tab(1, keys, True))
+            self._open_group_map[gid] = (header, g_rows)
+            self._open_layout.addWidget(header)
+            for row in g_rows:
+                row.set_order_position(None, total_enabled)
+                self._open_layout.addWidget(row)
         self._open_layout.addStretch(1)
         self._apply_project_filter(self.filter_input.text())
 
@@ -1065,7 +1283,7 @@ class RoutineEditorDialog(QDialog):
             normalize_project_key(item.project_key): idx for idx, item in enumerate(routine.items)
         }
 
-        # Tab 0: Sync & Pull (checked projects float to top)
+        # Tab 0: Sync & Pull (checked projects float to top; rest grouped by Library)
         sync_ordered = sorted(
             self._projects,
             key=lambda e: (
@@ -1075,12 +1293,17 @@ class RoutineEditorDialog(QDialog):
         )
         for entry in sync_ordered:
             it = existing_map.get(entry.key)
-            s_row = _SyncProjectRow(entry, checked=bool(it and it.sync_git))
+            s_row = _SyncProjectRow(
+                entry,
+                checked=bool(it and it.sync_git),
+                folder_name=self._folder_name_by_key.get(entry.key),
+                is_pinned=(entry.key in self._pinned_keys),
+            )
+            s_row.toggled_checked.connect(lambda _k, _c: self._rebuild_sync_layout())
             s_row.changed.connect(self._update_tab_counts)
             self._sync_rows.append(s_row)
             self._sync_row_map[entry.key] = s_row
-            self._sync_layout.addWidget(s_row)
-        self._sync_layout.addStretch(1)
+        self._rebuild_sync_layout()
 
         # Tab 1: Open 開啟 (preserve exact saved execution order for enabled projects)
         open_ordered = sorted(
@@ -1095,7 +1318,13 @@ class RoutineEditorDialog(QDialog):
         )
         for entry in open_ordered:
             it = existing_map.get(entry.key)
-            o_row = _OpenProjectRow(entry, self._config, it)
+            o_row = _OpenProjectRow(
+                entry,
+                self._config,
+                it,
+                folder_name=self._folder_name_by_key.get(entry.key),
+                is_pinned=(entry.key in self._pinned_keys),
+            )
             o_row.changed.connect(self._update_tab_counts)
             o_row.toggled_checked.connect(self._on_open_row_toggled)
             o_row.move_requested.connect(self.move_open_project)
@@ -1136,19 +1365,68 @@ class RoutineEditorDialog(QDialog):
         self._apply_project_filter(self.filter_input.text())
         self._update_tab_counts()
 
+    def _row_matches_filter(self, row: Any, needle: str, scope: str) -> bool:
+        entry = row.entry
+        if scope == "pinned":
+            if entry.key not in self._pinned_keys:
+                return False
+        elif scope.startswith("folder:"):
+            target_fid = scope[len("folder:") :]
+            if self._folder_id_by_key.get(entry.key) != target_fid:
+                return False
+        elif scope.startswith("category:"):
+            target_cat = scope[len("category:") :]
+            if entry.category != target_cat:
+                return False
+
+        if not needle:
+            return True
+        hay = f"{entry.name} {entry.category} {getattr(row, 'folder_name', '')}".casefold()
+        return needle in hay
+
     def _apply_project_filter(self, text: str) -> None:
         needle = text.strip().casefold()
         only_checked = self.only_checked_check.isChecked()
+        scope = str(self.scope_combo.currentData() or "all")
+        force_expand = bool(needle) or scope != "all"
+
+        # Checked rows stay visible when matching filter
         for s_row in self._sync_rows:
-            hay = f"{s_row.entry.name} {s_row.entry.category}".casefold()
-            match_txt = (not needle) or (needle in hay)
-            match_chk = (not only_checked) or s_row.sync_check.isChecked()
-            s_row.setVisible(match_txt and match_chk)
+            if s_row.sync_check.isChecked():
+                s_row.setVisible(self._row_matches_filter(s_row, needle, scope))
         for o_row in self._open_rows:
-            hay = f"{o_row.entry.name} {o_row.entry.category}".casefold()
-            match_txt = (not needle) or (needle in hay)
-            match_chk = (not only_checked) or o_row.open_check.isChecked()
-            o_row.setVisible(match_txt and match_chk)
+            if o_row.open_check.isChecked():
+                o_row.setVisible(self._row_matches_filter(o_row, needle, scope))
+
+        # Unchecked rows respect group collapse unless searching/scoping
+        for gid, (header, g_rows) in self._sync_group_map.items():
+            matched = [r for r in g_rows if self._row_matches_filter(r, needle, scope)]
+            collapsed = (gid in self._collapsed_groups) and not force_expand
+            show_header = (not only_checked) and bool(matched)
+            header.setVisible(show_header)
+            header.set_collapsed(collapsed)
+            header.set_count(len(matched))
+            for row in g_rows:
+                row.setVisible(show_header and (not collapsed) and (row in matched))
+
+        any_visible_unchecked = False
+        for gid, (header, g_rows) in self._open_group_map.items():
+            matched = [r for r in g_rows if self._row_matches_filter(r, needle, scope)]
+            collapsed = (gid in self._collapsed_groups) and not force_expand
+            show_header = (not only_checked) and bool(matched)
+            header.setVisible(show_header)
+            header.set_collapsed(collapsed)
+            header.set_count(len(matched))
+            if show_header:
+                any_visible_unchecked = True
+            for row in g_rows:
+                row.setVisible(show_header and (not collapsed) and (row in matched))
+
+        any_visible_enabled = any(
+            r.open_check.isChecked() and self._row_matches_filter(r, needle, scope)
+            for r in self._open_rows
+        )
+        self._unchecked_divider.setVisible(any_visible_enabled and any_visible_unchecked)
 
     def _populate_quick_add_menu(self) -> None:
         self._quick_add_menu.clear()
@@ -1162,21 +1440,36 @@ class RoutineEditorDialog(QDialog):
         if self._preselected_keys:
             self._quick_add_menu.addAction(
                 f"☑ 加入目前選取的 {len(self._preselected_keys)} 個專案 → {target_label}",
-                lambda: self._batch_set_current_tab(self._preselected_keys, True),
+                lambda: self._batch_set_tab(tab_idx, self._preselected_keys, True),
             )
             self._quick_add_menu.addSeparator()
+
+        if self._pinned_keys:
+            self._quick_add_menu.addAction(
+                f"★ 加入全部已釘選 ({len(self._pinned_keys)}) → {target_label}",
+                lambda: self._batch_set_tab(tab_idx, sorted(self._pinned_keys), True),
+            )
 
         if self._config.folders:
             folder_menu = self._quick_add_menu.addMenu(f"📁 從資料夾加入 → {target_label}")
             for folder in self._config.folders:
                 folder_menu.addAction(
                     f"{folder.name} ({len(folder.project_keys)})",
-                    lambda _c=False, keys=folder.project_keys: self._batch_set_current_tab(
-                        keys, True
+                    lambda _c=False, keys=folder.project_keys: self._batch_set_tab(
+                        tab_idx, keys, True
                     ),
                 )
-            self._quick_add_menu.addSeparator()
 
+        if self._categories:
+            cat_menu = self._quick_add_menu.addMenu(f"分類加入 → {target_label}")
+            for cat in self._categories:
+                cat_keys = [p.key for p in self._projects if p.category == cat]
+                cat_menu.addAction(
+                    f"{cat} ({len(cat_keys)})",
+                    lambda _c=False, ks=cat_keys: self._batch_set_tab(tab_idx, ks, True),
+                )
+
+        self._quick_add_menu.addSeparator()
         self._quick_add_menu.addAction(
             f"全選目前可見專案 → {target_label}",
             lambda: self._set_all_visible_current_tab(True),
@@ -1186,14 +1479,16 @@ class RoutineEditorDialog(QDialog):
             lambda: self._set_all_visible_current_tab(False, include_hidden=True),
         )
 
-    def _batch_set_current_tab(self, keys: Sequence[str], checked: bool) -> None:
-        tab_idx = self.editor_tabs.currentIndex()
+    def _batch_set_tab(self, tab_idx: int, keys: Sequence[str], checked: bool) -> None:
         if tab_idx == 0:
             for key in keys:
                 self.set_project_sync(key, checked)
         elif tab_idx == 1:
             for key in keys:
                 self.set_project_open(key, checked)
+
+    def _batch_set_current_tab(self, keys: Sequence[str], checked: bool) -> None:
+        self._batch_set_tab(self.editor_tabs.currentIndex(), keys, checked)
 
     def _set_all_visible_current_tab(self, checked: bool, *, include_hidden: bool = False) -> None:
         tab_idx = self.editor_tabs.currentIndex()

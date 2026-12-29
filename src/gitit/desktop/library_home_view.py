@@ -294,6 +294,7 @@ class _SelectionActionBar(QFrame):
     pin_clicked = Signal(bool)
     category_clicked = Signal(str)
     sync_clicked = Signal()
+    add_to_routine_clicked = Signal(object, str)  # routine_id | None, "open" | "sync"
     clear_clicked = Signal()
 
     def __init__(self, parent: QWidget) -> None:
@@ -302,6 +303,7 @@ class _SelectionActionBar(QFrame):
         self.setVisible(False)
         self._folders: list[ProjectFolderDef] = []
         self._categories: list[CategoryDef] = []
+        self._routines: list[RoutineDef] = []
         self._has_grouped_project = False
 
         row = QHBoxLayout(self)
@@ -338,6 +340,11 @@ class _SelectionActionBar(QFrame):
         self._sync_btn.clicked.connect(self.sync_clicked.emit)
         row.addWidget(self._sync_btn)
 
+        self._routine_btn = QPushButton("⚡ Routine ▾")
+        self._routine_menu = QMenu(self._routine_btn)
+        self._routine_btn.setMenu(self._routine_menu)
+        row.addWidget(self._routine_btn)
+
         clear_btn = QPushButton("✕")
         clear_btn.setObjectName("toastCloseBtn")
         clear_btn.setToolTip("取消選取 (Esc)")
@@ -352,9 +359,11 @@ class _SelectionActionBar(QFrame):
         has_grouped_project: bool,
         folders: Sequence[ProjectFolderDef],
         categories: Sequence[CategoryDef],
+        routines: Sequence[RoutineDef] = (),
     ) -> None:
         self._folders = list(folders)
         self._categories = list(categories)
+        self._routines = list(routines)
         self._has_grouped_project = has_grouped_project
         self._count_lbl.setText(f"已選 {total_count} 項")
 
@@ -363,6 +372,7 @@ class _SelectionActionBar(QFrame):
         self._move_btn.setEnabled(has_projects)
         self._cat_btn.setEnabled(has_projects)
         self._sync_btn.setEnabled(has_projects)
+        self._routine_btn.setEnabled(has_projects)
 
         self._move_menu.clear()
         for folder in self._folders:
@@ -387,6 +397,28 @@ class _SelectionActionBar(QFrame):
                 cat.label,
                 lambda _c=False, lbl=cat.label: self.category_clicked.emit(lbl),
             )
+
+        self._routine_menu.clear()
+        for r in self._routines:
+            r_sub = self._routine_menu.addMenu(f"⚡ {r.name}")
+            r_sub.addAction(
+                "加入 Open 開啟（並開啟編輯器）",
+                lambda _c=False, rid=r.id: self.add_to_routine_clicked.emit(rid, "open"),
+            )
+            r_sub.addAction(
+                "加入 Sync && Pull",
+                lambda _c=False, rid=r.id: self.add_to_routine_clicked.emit(rid, "sync"),
+            )
+        if self._routines:
+            self._routine_menu.addSeparator()
+        self._routine_menu.addAction(
+            "＋ 用選取項目建立新 Routine (Open)…",
+            lambda: self.add_to_routine_clicked.emit(None, "open"),
+        )
+        self._routine_menu.addAction(
+            "＋ 用選取項目建立新 Routine (Sync)…",
+            lambda: self.add_to_routine_clicked.emit(None, "sync"),
+        )
 
         should_show = total_count >= 2
         self.setVisible(should_show)
@@ -1573,6 +1605,7 @@ class LibraryHomeView(QWidget):
     run_routine_requested = Signal(str)
     sync_routine_requested = Signal(str)
     manage_routines_requested = Signal()
+    add_projects_to_routine_requested = Signal(object, list, str)  # routine_id|None, keys, mode
     check_alive_requested = Signal()
     dock_launch_requested = Signal(str)
     dock_stop_requested = Signal(str)
@@ -1780,6 +1813,7 @@ class LibraryHomeView(QWidget):
         self._selection_bar.pin_clicked.connect(self._emit_batch_pin)
         self._selection_bar.category_clicked.connect(self._emit_batch_category)
         self._selection_bar.sync_clicked.connect(self._emit_batch_sync)
+        self._selection_bar.add_to_routine_clicked.connect(self._emit_batch_add_to_routine)
         self._selection_bar.clear_clicked.connect(self.clear_selection)
 
         # Footer Row
@@ -2379,6 +2413,7 @@ class LibraryHomeView(QWidget):
             has_grouped_project=has_grouped,
             folders=self._folders,
             categories=self._categories,
+            routines=self._routines,
         )
 
     def select_tokens(self, tokens: Sequence[str]) -> None:
@@ -2568,6 +2603,41 @@ class LibraryHomeView(QWidget):
         if proj_keys:
             self.batch_sync_requested.emit(proj_keys)
 
+    def _emit_batch_add_to_routine(self, routine_id: object, mode: str) -> None:
+        proj_keys = self.selected_project_keys()
+        if proj_keys:
+            self.add_projects_to_routine_requested.emit(routine_id, proj_keys, mode)
+
+    def _populate_add_to_routine_menu(self, parent_menu: QMenu, proj_keys: list[str]) -> None:
+        keys = list(dict.fromkeys(proj_keys))
+        if not keys:
+            return
+        sub = parent_menu.addMenu("⚡ 加入 Routine")
+        for r in self._routines:
+            r_menu = sub.addMenu(f"⚡ {r.name}")
+            r_menu.addAction(
+                "加入 Open 開啟（並開啟編輯器）",
+                lambda _c=False, rid=r.id, ks=keys: self.add_projects_to_routine_requested.emit(
+                    rid, ks, "open"
+                ),
+            )
+            r_menu.addAction(
+                "加入 Sync && Pull",
+                lambda _c=False, rid=r.id, ks=keys: self.add_projects_to_routine_requested.emit(
+                    rid, ks, "sync"
+                ),
+            )
+        if self._routines:
+            sub.addSeparator()
+        sub.addAction(
+            "＋ 用選取項目建立新 Routine (Open)…",
+            lambda _c=False, ks=keys: self.add_projects_to_routine_requested.emit(None, ks, "open"),
+        )
+        sub.addAction(
+            "＋ 用選取項目建立新 Routine (Sync)…",
+            lambda _c=False, ks=keys: self.add_projects_to_routine_requested.emit(None, ks, "sync"),
+        )
+
     def _emit_batch_hide(self) -> None:
         proj_keys = self.selected_project_keys()
         if proj_keys:
@@ -2639,6 +2709,7 @@ class LibraryHomeView(QWidget):
                     lambda _c=False, lbl=cat.label: self._emit_batch_category(lbl),
                 )
             menu.addAction("↻ 批次同步 Git 狀態", self._emit_batch_sync)
+            self._populate_add_to_routine_menu(menu, proj_keys)
             menu.addSeparator()
             menu.addAction("從清單隱藏選取專案", self._emit_batch_hide)
 
@@ -3100,6 +3171,8 @@ class LibraryHomeView(QWidget):
             self.clear_selection()
         menu = QMenu(self)
         menu.addAction("📂 開啟資料夾", lambda: self.open_folder(folder.id))
+        if folder.project_keys:
+            self._populate_add_to_routine_menu(menu, list(folder.project_keys))
         menu.addSeparator()
         menu.addAction(
             "取消釘選資料夾" if folder.pinned else "釘選資料夾至最愛",
@@ -3215,6 +3288,7 @@ class LibraryHomeView(QWidget):
         )
         menu.addAction("開啟資料夾", lambda: self.quick_open_requested.emit(entry.key, "explorer"))
         menu.addAction("同步此專案狀態", lambda: self.sync_project_requested.emit(entry.key))
+        self._populate_add_to_routine_menu(menu, [entry.key])
         menu.addSeparator()
 
         menu.addAction("🎨 更換專案圖示…", lambda: self.change_icon_requested.emit(entry.key))

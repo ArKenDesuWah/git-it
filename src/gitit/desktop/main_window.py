@@ -127,6 +127,8 @@ from gitit.workspace import (
     CustomScriptDef,
     ProjectEntry,
     ProjectOverride,
+    RoutineDef,
+    RoutineItemDef,
     TerminalProfile,
     ToolsConfig,
     WorkspaceConfig,
@@ -170,6 +172,8 @@ from gitit.workspace import (
     set_project_script_prefer_terminal,
     set_projects_category,
     set_projects_hidden,
+    slugify_routine_id,
+    upsert_routine,
 )
 from gitit.workspace import set_project_display_name as apply_project_display_name_override
 
@@ -616,6 +620,7 @@ class DevManagerWindow(QMainWindow):
         self.library_view.run_routine_requested.connect(self.run_routine_by_id)
         self.library_view.sync_routine_requested.connect(self.sync_routine_by_id)
         self.library_view.manage_routines_requested.connect(self.open_routine_manager)
+        self.library_view.add_projects_to_routine_requested.connect(self.add_projects_to_routine)
         self.library_view.check_alive_requested.connect(self.refresh_alive_statuses)
         self.library_view.dock_launch_requested.connect(self.dock_launch_project)
         self.library_view.dock_stop_requested.connect(self.dock_stop_project)
@@ -782,20 +787,32 @@ class DevManagerWindow(QMainWindow):
         self._publish_btn.setProperty("variant", "primary")
         self._publish_btn.clicked.connect(self._on_publish_clicked)
         self._publish_btn.setVisible(False)
-        self._refresh_btn = QPushButton("Refresh F5")
+        self._refresh_btn = QPushButton("↻ F5")
         self._refresh_btn.setToolTip("重新整理目前選取的專案 (F5 / Ctrl+R)")
         self._refresh_btn.clicked.connect(self.refresh_current_project)
 
-        for btn in (
-            self._vscode_btn,
-            self._term_btn,
-            self._folder_btn,
-            self._pull_btn,
-            self._push_btn,
-            self._publish_btn,
-            self._refresh_btn,
-        ):
-            self._tools_flow.addWidget(btn)
+        self._open_tools_group = QFrame()
+        self._open_tools_group.setObjectName("heroActionGroup")
+        open_grp_layout = QHBoxLayout(self._open_tools_group)
+        open_grp_layout.setContentsMargins(4, 3, 4, 3)
+        open_grp_layout.setSpacing(4)
+        for btn in (self._vscode_btn, self._term_btn, self._folder_btn):
+            open_grp_layout.addWidget(btn)
+
+        self._tools_divider = QFrame()
+        self._tools_divider.setObjectName("heroActionDivider")
+
+        self._git_tools_group = QFrame()
+        self._git_tools_group.setObjectName("heroActionGroup")
+        git_grp_layout = QHBoxLayout(self._git_tools_group)
+        git_grp_layout.setContentsMargins(4, 3, 4, 3)
+        git_grp_layout.setSpacing(4)
+        for btn in (self._pull_btn, self._push_btn, self._publish_btn, self._refresh_btn):
+            git_grp_layout.addWidget(btn)
+
+        self._tools_flow.addWidget(self._open_tools_group)
+        self._tools_flow.addWidget(self._tools_divider)
+        self._tools_flow.addWidget(self._git_tools_group)
         deck_col.addWidget(self._tools_wrap)
 
         self._hero_main_layout.addWidget(deck_wrap)
@@ -1263,7 +1280,7 @@ class DevManagerWindow(QMainWindow):
     def _end_manual_refresh(self) -> None:
         self._manual_refresh_in_flight = False
         self._refresh_hint_timer.stop()
-        self._refresh_btn.setText("Refresh F5")
+        self._refresh_btn.setText("↻ F5")
 
     def _show_refreshing_label(self) -> None:
         if self._manual_refresh_in_flight:
@@ -2000,12 +2017,18 @@ class DevManagerWindow(QMainWindow):
         self._pull_btn.setToolTip(pull_tip)
 
         self._push_btn.setVisible(show_pull_push)
+        has_ahead = bool(s is not None and s.ahead > 0)
         if self._busy and self._busy_action == "push":
             self._push_btn.setText("Pushing…")
-        elif s is not None and s.ahead > 0:
+        elif has_ahead and s is not None:
             self._push_btn.setText(f"↑ Push ({s.ahead})")
         else:
             self._push_btn.setText("↑ Push")
+        desired_push_variant = "primary" if has_ahead else ""
+        if self._push_btn.property("variant") != desired_push_variant:
+            self._push_btn.setProperty("variant", desired_push_variant)
+            self._push_btn.style().unpolish(self._push_btn)
+            self._push_btn.style().polish(self._push_btn)
         self._push_btn.setEnabled(push_enabled)
         self._push_btn.setToolTip(push_tip)
 
@@ -2863,12 +2886,18 @@ class DevManagerWindow(QMainWindow):
 
     # ==================== Application Dock: Routines & Alive ====================
 
-    def open_routine_manager(self) -> None:
-        current_rid = self.library_view.selected_routine_id() or None
+    def open_routine_manager(
+        self,
+        *,
+        initial_routine_id: str | None = None,
+        initial_tab: int | None = None,
+    ) -> None:
+        current_rid = initial_routine_id or self.library_view.selected_routine_id() or None
         dlg = RoutineEditorDialog(
             self._config,
             self._projects,
             initial_routine_id=current_rid,
+            initial_tab=initial_tab,
             preselected_keys=self.library_view.selected_project_keys(),
             parent=self,
         )
@@ -2882,6 +2911,94 @@ class DevManagerWindow(QMainWindow):
             f"已儲存 {len(self._config.routines)} 組 Routine 設定。",
             tone="success",
         )
+
+    def add_projects_to_routine(
+        self,
+        routine_id: str | None,
+        project_keys: Sequence[str],
+        mode: str = "open",
+        *,
+        new_routine_name: str | None = None,
+        open_editor: bool = True,
+    ) -> RoutineDef | None:
+        """Add Library project(s) into an existing or new Routine (`open` | `sync`)."""
+        keys = list(dict.fromkeys(normalize_project_key(k) for k in project_keys if str(k).strip()))
+        if not keys:
+            return None
+        target_mode = "sync" if mode == "sync" else "open"
+
+        if routine_id is None:
+            name = (new_routine_name or "").strip()
+            if not name:
+                text, ok = QInputDialog.getText(
+                    self,
+                    "建立新 Routine",
+                    f"為已選取的 {len(keys)} 個專案輸入新 Routine 名稱：",
+                )
+                name = text.strip() if ok else ""
+            if not name:
+                return None
+            base_id = slugify_routine_id(name)
+            used_ids = {r.id for r in self._config.routines}
+            rid = base_id
+            suffix = 2
+            while rid in used_ids:
+                rid = f"{base_id}-{suffix}"
+                suffix += 1
+            routine = RoutineDef(id=rid, name=name, items=(), include_routines=())
+        else:
+            existing = find_routine(self._config, routine_id)
+            if existing is None:
+                self.show_banner(f"找不到 Routine：{routine_id}", tone="warning")
+                return None
+            routine = existing
+
+        items = list(routine.items)
+        idx_by_key = {normalize_project_key(it.project_key): i for i, it in enumerate(items)}
+        for key in keys:
+            if key in idx_by_key:
+                prev = items[idx_by_key[key]]
+                if target_mode == "sync":
+                    items[idx_by_key[key]] = replace(prev, sync_git=True)
+                elif not prev.launch_enabled:
+                    items[idx_by_key[key]] = replace(
+                        prev,
+                        launch_enabled=True,
+                        launch_mode=prev.launch_mode or "live_output",
+                    )
+            else:
+                if target_mode == "sync":
+                    items.append(
+                        RoutineItemDef(
+                            project_key=key,
+                            sync_git=True,
+                            launch_enabled=False,
+                        )
+                    )
+                else:
+                    items.append(
+                        RoutineItemDef(
+                            project_key=key,
+                            sync_git=False,
+                            launch_enabled=True,
+                            launch_mode="live_output",
+                        )
+                    )
+                idx_by_key[key] = len(items) - 1
+
+        updated = replace(routine, items=tuple(items))
+        self._config = upsert_routine(self._config, updated)
+        self._persist_config()
+        self.library_view.set_routines(self._config.routines)
+        self._refresh_tray_menu()
+        mode_label = "Sync & Pull" if target_mode == "sync" else "Open 開啟"
+        self.show_banner(
+            f"已將 {len(keys)} 個專案加入「{updated.name}」的 {mode_label}。",
+            tone="success",
+        )
+        if target_mode == "open" and open_editor:
+            self.open_routine_manager(initial_routine_id=updated.id, initial_tab=1)
+        return updated
 
     def _sync_running_alerts(self) -> None:
         sessions = self.scripts_env_view.running_inline_sessions()
@@ -3460,6 +3577,7 @@ class DevManagerWindow(QMainWindow):
             self._hero_main_layout.setDirection(target_dir)
         self._launch_row.setStretch(0, 0 if stacked else 1)
         self._tools_flow.set_align_right(not stacked)
+        self._tools_divider.setVisible(not stacked)
         horiz = 16 if w < 860 else 24
         self._hero_outer.setContentsMargins(horiz, 12 if stacked else 14, horiz, 14)
 

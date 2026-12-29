@@ -962,6 +962,22 @@ QPushButton[variant="icon"] {{
     min-width: 28px;
 }}
 
+QFrame#heroActionGroup {{
+    background-color: {t.bg_surface};
+    border: 1px solid {t.border_subtle};
+    border-radius: {t.radius_md}px;
+}}
+
+QFrame#heroActionDivider {{
+    background-color: {t.border_strong};
+    border: none;
+    min-width: 1px;
+    max-width: 1px;
+    min-height: 20px;
+    max-height: 20px;
+    margin: 0px 4px;
+}}
+
 QTreeWidget, QListWidget {{
     background-color: transparent;
     border: none;

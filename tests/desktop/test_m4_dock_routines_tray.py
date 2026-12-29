@@ -443,3 +443,107 @@ def test_routine_editor_orders_open_projects_and_persists_sequence(
     assert dlg2._open_rows[1].entry.key == k_alpha
     dlg2.close()
     dlg.close()
+
+
+def test_routine_editor_library_grouping_scope_filter_and_library_quick_add(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    from gitit.workspace import (
+        ProjectFolderDef,
+        ProjectOverride,
+        discover_workspace,
+        load_workspace_config,
+    )
+
+    ws = tmp_path / "ws"
+    p_pin = ws / "cat-a" / "pinned-app"
+    p_f1 = ws / "cat-b" / "web-one"
+    p_f2 = ws / "cat-b" / "web-two"
+    p_other = ws / "cat-c" / "other-tool"
+    for p in (p_pin, p_f1, p_f2, p_other):
+        p.mkdir(parents=True)
+        (p / "pyproject.toml").write_text(f'[project]\nname = "{p.name}"\n', encoding="utf-8")
+
+    k_pin, k_f1, k_f2, k_other = (normalize_project_key(p) for p in (p_pin, p_f1, p_f2, p_other))
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws), mode=RootScanMode.CATEGORIZED),),
+        project_overrides={k_pin: ProjectOverride(pinned=True)},
+        folders=(
+            ProjectFolderDef(
+                id="web-suite",
+                name="Web Suite",
+                project_keys=(k_f1, k_f2),
+            ),
+        ),
+    )
+    scan = discover_workspace(cfg)
+
+    dlg = RoutineEditorDialog(cfg, scan.projects)
+    qtbot.addWidget(dlg)
+    dlg.create_routine("Grouped Flow")
+
+    # Groups reflect Library hierarchy: Pinned -> Folder -> Categories
+    group_ids = list(dlg._open_group_map.keys())
+    assert group_ids[0] == "pinned"
+    assert group_ids[1] == "folder:web-suite"
+    assert "category:cat-c" in group_ids
+
+    # Scope filter: pinned shows only pinned-app
+    assert dlg.set_scope_filter("pinned") is True
+    assert dlg._open_row_map[k_pin].isHidden() is False
+    assert dlg._open_row_map[k_f1].isHidden() is True
+    assert dlg._open_row_map[k_other].isHidden() is True
+
+    # Scope filter: folder shows only Web Suite members
+    assert dlg.set_scope_filter("folder:web-suite") is True
+    assert dlg._open_row_map[k_f1].isHidden() is False
+    assert dlg._open_row_map[k_f2].isHidden() is False
+    assert dlg._open_row_map[k_pin].isHidden() is True
+
+    # Folder-name search also matches members inside that folder
+    assert dlg.set_scope_filter("all") is True
+    dlg.filter_input.setText("Web Suite")
+    assert dlg._open_row_map[k_f1].isHidden() is False
+    assert dlg._open_row_map[k_f2].isHidden() is False
+    assert dlg._open_row_map[k_other].isHidden() is True
+    dlg.filter_input.clear()
+
+    # One-click group add enables both members in Web Suite
+    folder_header, _ = dlg._open_group_map["folder:web-suite"]
+    folder_header.add_all_btn.click()
+    assert dlg._open_row_map[k_f1].open_check.isChecked() is True
+    assert dlg._open_row_map[k_f2].open_check.isChecked() is True
+    dlg.close()
+
+    # Window helper: add directly from Library to new Sync routine and existing Open routine
+    cfg_path = tmp_path / "workspace.json"
+    window = DevManagerWindow(config=cfg, config_path=cfg_path)
+    qtbot.addWidget(window)
+    created = window.add_projects_to_routine(
+        None,
+        [k_f1, k_f2],
+        mode="sync",
+        new_routine_name="Suite Sync",
+        open_editor=False,
+    )
+    assert created is not None
+    assert created.id == "suite-sync"
+    assert all(it.sync_git and not it.launch_enabled for it in created.items)
+
+    updated = window.add_projects_to_routine(
+        created.id,
+        [k_pin],
+        mode="open",
+        open_editor=False,
+    )
+    assert updated is not None
+    pin_item = next(it for it in updated.items if it.project_key == k_pin)
+    assert pin_item.launch_enabled is True
+    assert pin_item.effective_launch_mode == "live_output"
+
+    loaded, warn = load_workspace_config(cfg_path)
+    assert warn is None
+    assert loaded.routines[0].id == "suite-sync"
+    assert len(loaded.routines[0].items) == 3
+    window.close()

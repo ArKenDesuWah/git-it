@@ -272,13 +272,16 @@ def test_primary_buttons_retain_amber_background_and_pinned_reorder_reuses_cards
     qtbot.waitUntil(lambda: window._publish_btn.isVisible(), timeout=4000)
     qtbot.wait(50)
 
-    # Verify hero secondary action buttons sit on a single horizontal row on wide windows
-    assert window._vscode_btn.geometry().y() == window._refresh_btn.geometry().y()
+    # Verify hero action groups sit on a single horizontal row in exact L->R order
+    from PySide6.QtCore import QPoint
+
+    assert window._open_tools_group.geometry().y() == window._git_tools_group.geometry().y()
     assert (
-        window._vscode_btn.geometry().x()
-        < window._term_btn.geometry().x()
-        < window._folder_btn.geometry().x()
-        < window._refresh_btn.geometry().x()
+        window._vscode_btn.mapTo(window._tools_wrap, QPoint(0, 0)).x()
+        < window._term_btn.mapTo(window._tools_wrap, QPoint(0, 0)).x()
+        < window._folder_btn.mapTo(window._tools_wrap, QPoint(0, 0)).x()
+        < window._tools_divider.mapTo(window._tools_wrap, QPoint(0, 0)).x()
+        < window._refresh_btn.mapTo(window._tools_wrap, QPoint(0, 0)).x()
     )
 
     # Verify QSS has hover outline only (no persistent selected outline on non-hovered cards)
@@ -490,4 +493,62 @@ def test_refresh_f5_and_reenter_sync_updated_pyproject_scripts_from_any_tab(
     window.show_library_home()
     assert window.select_project_by_path(repo) is True
     assert window.launch_btn.text() == "▶ LAUNCH  alpha-v3"
+    window.close()
+
+
+def test_hero_action_deck_groups_divider_and_conditional_push_highlight(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    ws_root = tmp_path / "projects"
+    repo = ws_root / "cat" / "deck-repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "remote", "add", "origin", "https://example.com/user/deck-repo.git")
+    (repo / "README.md").write_text("# deck\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "🎉 init(init): initial commit")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "branch", "--set-upstream-to=origin/main", "main")
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
+    )
+    window = DevManagerWindow(config=cfg, config_path=tmp_path / "workspace.json")
+    qtbot.addWidget(window)
+    assert window.select_project_by_path(repo) is True
+    qtbot.waitUntil(lambda: window._active_summary is not None, timeout=4000)
+
+    # Action buttons are grouped into two clusters with divider and compact refresh text
+    assert window._open_tools_group.objectName() == "heroActionGroup"
+    assert window._tools_divider.objectName() == "heroActionDivider"
+    assert window._git_tools_group.objectName() == "heroActionGroup"
+    assert window._refresh_btn.text() == "↻ F5"
+
+    # When ahead == 0, Push stays secondary so LAUNCH remains the single primary CTA
+    assert window._active_summary.ahead == 0
+    assert window._push_btn.property("variant") == ""
+    assert window._push_btn.text() == "↑ Push"
+
+    # When ahead > 0, Push highlights as primary CTA with commit count
+    (repo / "extra.txt").write_text("hi\n", encoding="utf-8")
+    _git(repo, "add", "extra.txt")
+    _git(repo, "commit", "-m", "✨ feat(deck): add extra file")
+    window.refresh_current_project()
+    qtbot.waitUntil(
+        lambda: window._active_summary is not None and window._active_summary.ahead == 1,
+        timeout=4000,
+    )
+    assert window._push_btn.property("variant") == "primary"
+    assert window._push_btn.text() == "↑ Push (1)"
+
+    # Responsive narrow layout hides vertical divider when hero stacks
+    window.resize(780, 620)
+    window._update_responsive_hero()
+    assert window._tools_divider.isHidden() is True
+    window.resize(1360, 820)
+    window._update_responsive_hero()
+    assert window._tools_divider.isHidden() is False
     window.close()
