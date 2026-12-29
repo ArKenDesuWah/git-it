@@ -771,11 +771,14 @@ class DevManagerWindow(QMainWindow):
         self._folder_btn.clicked.connect(lambda: self._quick_open_active("explorer"))
 
         self._pull_btn = QPushButton("↓ Safe Pull")
+        self._pull_btn.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self._pull_btn.clicked.connect(self._on_pull_clicked)
         self._push_btn = QPushButton("↑ Push")
+        self._push_btn.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self._push_btn.setProperty("variant", "primary")
         self._push_btn.clicked.connect(self._on_push_clicked)
         self._publish_btn = QPushButton("☁ Publish")
+        self._publish_btn.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self._publish_btn.setProperty("variant", "primary")
         self._publish_btn.clicked.connect(self._on_publish_clicked)
         self._publish_btn.setVisible(False)
@@ -1935,29 +1938,83 @@ class DevManagerWindow(QMainWindow):
         self._refresh_btn.setEnabled(has_proj and not self._busy)
 
         s = self._active_summary
-        is_repo = bool(has_proj and s is not None and s.is_repo)
-        has_remote = bool(is_repo and s is not None and s.has_remote)
+        is_loading = has_proj and s is None
+        cached = (
+            self.library_view.cached_summaries().get(self._active_project.key)
+            if (has_proj and self._active_project is not None)
+            else None
+        )
+        has_git_dir = bool(
+            has_proj
+            and self._active_project is not None
+            and (self._active_project.path / ".git").exists()
+        )
 
-        self._pull_btn.setVisible(is_repo and has_remote)
+        if is_loading:
+            if cached is not None and cached.is_repo and not cached.has_remote:
+                show_pull_push = False
+                show_publish = True
+            elif (cached is not None and cached.is_repo) or has_git_dir:
+                show_pull_push = True
+                show_publish = False
+            else:
+                show_pull_push = False
+                show_publish = False
+            pull_enabled = False
+            push_enabled = False
+            publish_enabled = False
+            pull_tip = "正在讀取專案 Git 狀態，載入完成後即可 Pull"
+            push_tip = "正在讀取專案 Git 狀態，載入完成後即可 Push"
+            publish_tip = "正在讀取專案 Git 狀態，請稍候…"
+        else:
+            is_repo = bool(has_proj and s is not None and s.is_repo)
+            has_remote = bool(is_repo and s is not None and s.has_remote)
+            show_pull_push = is_repo and has_remote
+            show_publish = is_repo and not has_remote
+            pull_enabled = bool(has_remote and s and s.branch and not self._busy)
+            push_enabled = bool(has_remote and s and s.has_commits and not self._busy)
+            publish_enabled = bool(show_publish and not self._busy)
+
+            if self._busy:
+                pull_tip = "正在執行其他 Git 操作，請稍候…"
+                push_tip = "正在執行其他 Git 操作，請稍候…"
+                publish_tip = "正在執行其他 Git 操作，請稍候…"
+            else:
+                pull_tip = (
+                    "從遠端安全拉取最新變更 (git pull)"
+                    if pull_enabled
+                    else "目前處於 detached HEAD 狀態，無法直接 Pull"
+                )
+                push_tip = (
+                    "推送本機 Commit 至遠端倉庫 (git push)"
+                    if push_enabled
+                    else "目前尚無任何 Commit，請先提交後再 Push"
+                )
+                publish_tip = "將本機倉庫發布至 GitHub 遠端"
+
+        self._pull_btn.setVisible(show_pull_push)
         self._pull_btn.setText(
             "Pulling…" if self._busy and self._busy_action == "pull" else "↓ Safe Pull"
         )
-        self._pull_btn.setEnabled(bool(has_remote and s and s.branch and not self._busy))
+        self._pull_btn.setEnabled(pull_enabled)
+        self._pull_btn.setToolTip(pull_tip)
 
-        self._push_btn.setVisible(is_repo and has_remote)
+        self._push_btn.setVisible(show_pull_push)
         if self._busy and self._busy_action == "push":
             self._push_btn.setText("Pushing…")
         elif s is not None and s.ahead > 0:
             self._push_btn.setText(f"↑ Push ({s.ahead})")
         else:
             self._push_btn.setText("↑ Push")
-        self._push_btn.setEnabled(bool(has_remote and s and s.has_commits and not self._busy))
+        self._push_btn.setEnabled(push_enabled)
+        self._push_btn.setToolTip(push_tip)
 
-        self._publish_btn.setVisible(is_repo and not has_remote)
+        self._publish_btn.setVisible(show_publish)
         self._publish_btn.setText(
             "Publishing…" if self._busy and self._busy_action == "publish" else "☁ Publish"
         )
-        self._publish_btn.setEnabled(bool(is_repo and not has_remote and not self._busy))
+        self._publish_btn.setEnabled(publish_enabled)
+        self._publish_btn.setToolTip(publish_tip)
         self._tools_flow.invalidate()
         self._tools_wrap.updateGeometry()
 

@@ -573,3 +573,55 @@ def test_discard_changes_confirmation_cancel_and_confirm_flow(
     assert window.changes_view.discard_file_btn.isHidden() is True
     assert window.changes_view.discard_menu_btn.isEnabled() is False
     window.close()
+
+
+def test_header_pull_push_stay_visible_disabled_with_reason_while_loading(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    ws_root = tmp_path / "projects"
+    repo = ws_root / "cat" / "demo-remote"
+    _create_sample_repo(repo, dirty=False)
+    _git(repo, "remote", "add", "origin", "https://example.com/user/demo-remote.git")
+
+    release = threading.Event()
+
+    class SlowSummaryGitClient(GitClient):
+        def get_repo_summary(self):  # type: ignore[override]
+            release.wait(timeout=3.0)
+            return super().get_repo_summary()
+
+    cfg = WorkspaceConfig(
+        roots=(WorkspaceRoot(id="r1", path=str(ws_root), mode=RootScanMode.CATEGORIZED),)
+    )
+    window = DevManagerWindow(
+        config=cfg,
+        config_path=tmp_path / "workspace.json",
+        git_factory=SlowSummaryGitClient,
+    )
+    qtbot.addWidget(window)
+    assert window.select_project_by_path(repo) is True
+
+    # While Git state loads, Pull & Push stay visible (no layout jump), disabled with tips
+    assert window._active_summary is None
+    assert window._pull_btn.isHidden() is False
+    assert window._push_btn.isHidden() is False
+    assert window._pull_btn.isEnabled() is False
+    assert window._push_btn.isEnabled() is False
+    assert window._pull_btn.testAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips) is True
+    assert window._push_btn.testAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips) is True
+    assert "正在讀取專案 Git 狀態" in window._pull_btn.toolTip()
+    assert "正在讀取專案 Git 狀態" in window._push_btn.toolTip()
+
+    # Once loaded, both stay visible and become enabled with ready tooltips
+    release.set()
+    qtbot.waitUntil(lambda: window._active_summary is not None, timeout=5000)
+    assert window._pull_btn.isHidden() is False
+    assert window._push_btn.isHidden() is False
+    assert window._pull_btn.isEnabled() is True
+    assert window._push_btn.isEnabled() is True
+    assert "git pull" in window._pull_btn.toolTip()
+    assert "git push" in window._push_btn.toolTip()
+    window.close()
